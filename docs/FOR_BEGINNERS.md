@@ -258,10 +258,12 @@ Everything in the Control Center is also available from the terminal for develop
 
 ```sh
 # Install Ocliv on a Relay host (Linux x86_64 / ARM64):
-curl -fsSL https://raw.githubusercontent.com/B-A-M-N/ocliv/master/packaging/install/install-relay.sh | sudo sh
+# Pin v0.1.2 explicitly because GitHub's latest endpoint skips prereleases.
+curl -fsSLo install-relay.sh https://raw.githubusercontent.com/B-A-M-N/ocliv/v0.1.2/packaging/install/install-relay.sh
+sh install-relay.sh --version v0.1.2 --min-sequence 1019 --dir /usr/local/bin
 
 # Set up Relay + automatic HTTPS (single-host easiest for beginners):
-sudo ocliv setup --auto --edge-mode single-host --hostname myname.duckdns.org --acme-email you@example.com
+sudo ocliv setup --auto --edge single-host --hostname myname.duckdns.org --acme-email you@example.com
 
 # Enroll your publisher computer over SSH (or `--local` on the same machine):
 ocliv device add user@my-computer --install

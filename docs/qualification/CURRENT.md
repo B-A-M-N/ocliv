@@ -1,6 +1,6 @@
 # Release qualification
 
-Ocliv v0.1.2 is prepared as a public prerelease. Installation readiness for a
+Ocliv v0.1.2 sequence 1019 is available as a signed public prerelease. Installation readiness for a
 particular deployment depends on evidence from that deployment and the exact
 signed release. Keep private receipts, configuration and observed identities
 outside the source repository.

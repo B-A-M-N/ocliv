@@ -13,7 +13,9 @@ One Linux VPS with a public IP is the simplest production relay: no LAN, no rout
 Download and verify the Ed25519-signed Linux release binary directly from GitHub Releases (no Go, Git, or Docker required):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/B-A-M-N/ocliv/master/packaging/install/install-relay.sh | sudo sh
+# Pin v0.1.2 explicitly because GitHub's latest endpoint skips prereleases.
+curl -fsSLo install-relay.sh https://raw.githubusercontent.com/B-A-M-N/ocliv/v0.1.2/packaging/install/install-relay.sh
+sh install-relay.sh --version v0.1.2 --min-sequence 1019 --dir /usr/local/bin
 ```
 
 ## 2. Configure DNS & firewall

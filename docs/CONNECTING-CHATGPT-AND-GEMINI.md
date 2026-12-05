@@ -2,6 +2,11 @@
 
 This guide covers the exact, end-to-end steps to register an Ocliv-hosted MCP server with **ChatGPT** and **Gemini (Google)** using Ocliv's native self-hosted OAuth 2.1 authorization server — **no Auth0, no external IdP, and no manual pairing-secret copying required**.
 
+> The steps describe implemented OAuth workflows. Official-client acceptance
+> depends on the provider and deployment. See the
+> [qualification guide](qualification/CURRENT.md) for the evidence required
+> to verify discovery, invocation, refresh and revocation.
+
 > New to terminals, MCPs, or self-hosting? Start with the plain-English [Beginner's Manual](FOR_BEGINNERS.md) first, including its section on **the real dangers of MCPs** and safe operating habits.
 
 ---
