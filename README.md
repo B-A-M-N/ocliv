@@ -193,23 +193,21 @@ Review the instance-specific override and current revision. The
 [operator guide](docs/OPERATOR.md) covers guarded repair, service recovery,
 and forward-only backup and restore.
 
-## Integration surfaces and verification
+## Choose your integration
 
-- **Remote MCP clients** use Streamable HTTP and managed or upstream OAuth.
-  Ocliv provides compatible protocol flows and provider setup guidance.
-  Provider interoperability is verified separately through actual official
-  clients and includes discovery, invocation, refresh and revocation.
-- **Autonomous clients** use the same MCP endpoint with a scoped agent key.
-- **Operator automation** uses the CLI, the loopback Control Center, or
-  the [local MCP management adapter](docs/CONNECTING-CHATGPT-AND-GEMINI.md).
-  The [Skybridge integration](integrations/skybridge/README.md) adds a
-  hosted management adapter with its own authorization policy.
-- **The ChatGPT plugin template** is packaged for a specific qualified
-  endpoint. See the [integration guide](integrations/chatgpt-plugin/README.md).
+| Client or operator | Start here |
+| --- | --- |
+| **ChatGPT** | Use a private connection URL from **Access & Connections** in the Control Center or from `ocliv connect tools`. For the canonical URL and exact redirect trust workflow, follow the [ChatGPT setup guide](docs/CONNECTING-CHATGPT-AND-GEMINI.md#part-1-registering-an-mcp-server-with-chatgpt). |
+| **Gemini and Google Connected Apps** | Use **Connect Gemini** in the Control Center or provision a confidential client with `ocliv connect google`. Use the provider's exact callback URL and handle the one-time client secret privately. See the [Gemini setup guide](docs/CONNECTING-CHATGPT-AND-GEMINI.md#part-2-registering-an-mcp-server-with-gemini-google). |
+| **Other MCP clients** | Use an independent private enrollment with an OAuth-capable Streamable HTTP client. For headless requests, use the canonical MCP endpoint and a scoped agent bearer credential. See [MCP hosting](docs/MCP-HOSTING.md). |
+| **Operator automation** | Use the CLI, the loopback Control Center, or the local stdio management adapter. Use [Skybridge](integrations/skybridge/README.md) for hosted MCP management with its own authorization policy. |
+| **ChatGPT plugin template** | Package the [plugin template](integrations/chatgpt-plugin/README.md) for a specific qualified public endpoint. |
 
-The [qualification guide](docs/qualification/CURRENT.md) distinguishes
-software capabilities, signed-artifact checks and acceptance of a particular
-deployment.
+The provider guides describe the workflows Ocliv implements. Actual
+interoperability depends on the provider and deployment. The
+[qualification guide](docs/qualification/CURRENT.md) tracks the separate
+checks with official clients, including authorization, discovery, tool
+execution, reconnect and revocation.
 
 ## Signed release and V29 upgrades
 
@@ -222,6 +220,9 @@ and credential state when changing executables. See the
 The Ed25519-signed manifest binds the exact Git commit, release version,
 sequence, Linux binaries and CycloneDX SBOM. The SBOM identifies the root
 module version and exact source tree and records Go dependency relationships.
+The release checks include a Go vulnerability scan and separate production and
+development dependency audits for Skybridge.
+
 From a trusted Ocliv checkout with the complete bundle downloaded, verify it
 offline. Replace the bundle directory with your download location.
 
