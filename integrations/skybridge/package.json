@@ -29,7 +29,7 @@
     "@vitejs/plugin-react": "^5.0.0",
     "alpic": "1.190.0",
     "typescript": "^5.9.3",
-    "vite": "^7.1.0"
+    "vite": "^8.4.0"
   },
   "overrides": {
     "@alpic-ai/sdk": {
