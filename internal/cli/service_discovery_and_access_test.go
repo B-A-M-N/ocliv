@@ -21,6 +21,7 @@ func TestP0FirstStartHTTPLeaseDiscoveryAndNegativeCases(t *testing.T) {
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
 	t.Setenv("USER", "testuser")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	seedEnrolledProfileForTest(t, "https://relay.example")
 
@@ -40,8 +41,16 @@ func TestP0FirstStartHTTPLeaseDiscoveryAndNegativeCases(t *testing.T) {
 			return http.StatusNotFound, nil, nil
 		},
 		systemctl: func(args ...string) (string, error) {
+			if len(args) >= 2 && (args[0] == "start" || args[0] == "restart") && strings.HasPrefix(args[1], "ocliv-publisher@") {
+				if st, serr := openServicesForProfile("default"); serr == nil {
+					if rec, ok, _ := st.Get("MyApp"); ok {
+						_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRolePublisher)
+					}
+				}
+				return "", nil
+			}
 			if len(args) > 0 && args[0] == "show" {
-				return "loaded", nil
+				return mockSystemdShow(args, testSystemdInvocationID), nil
 			}
 			if len(args) > 0 && args[0] == "is-enabled" {
 				return "enabled", nil
@@ -114,6 +123,7 @@ func TestP0MutableTargetUpdateRebindsRunningPublisher(t *testing.T) {
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
 	t.Setenv("USER", "testuser")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	seedEnrolledProfileForTest(t, "https://relay.example")
 
@@ -140,16 +150,26 @@ func TestP0MutableTargetUpdateRebindsRunningPublisher(t *testing.T) {
 		systemctl: func(args ...string) (string, error) {
 			if len(args) >= 2 && args[0] == "start" && strings.HasPrefix(args[1], "ocliv-publisher@") {
 				unitActive = true
+				if st, serr := openServicesForProfile("default"); serr == nil {
+					if rec, ok, _ := st.Get("web"); ok {
+						_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRolePublisher)
+					}
+				}
 				return "", nil
 			}
 			if len(args) >= 2 && args[0] == "restart" && strings.HasPrefix(args[1], "ocliv-publisher@") {
 				restartedUnit = true
 				unitActive = true
 				currentRelayPort = 4000
+				if st, serr := openServicesForProfile("default"); serr == nil {
+					if rec, ok, _ := st.Get("web"); ok {
+						_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRolePublisher)
+					}
+				}
 				return "", nil
 			}
 			if len(args) > 0 && args[0] == "show" {
-				return "loaded", nil
+				return mockSystemdShow(args, testSystemdInvocationID), nil
 			}
 			if len(args) > 0 && args[0] == "is-enabled" {
 				return "enabled", nil

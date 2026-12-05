@@ -24,10 +24,10 @@ func TestDynv6UpdateSendsAuthParams(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := UpdateDynv6(ctx, srv.URL, "bamnlabs.dynv6.net", "TESTTOKEN", "203.0.113.9", "2001:db8::1"); err != nil {
+	if err := UpdateDynv6(ctx, srv.URL, "fixture-ocliv.dynv6.net", "TESTTOKEN", "203.0.113.9", "2001:db8::1"); err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if gotHost != "bamnlabs.dynv6.net" || gotToken != "TESTTOKEN" || gotV4 != "203.0.113.9" || gotV6 != "2001:db8::1" {
+	if gotHost != "fixture-ocliv.dynv6.net" || gotToken != "TESTTOKEN" || gotV4 != "203.0.113.9" || gotV6 != "2001:db8::1" {
 		t.Fatalf("params host=%q token=%q v4=%q v6=%q", gotHost, gotToken, gotV4, gotV6)
 	}
 }
@@ -51,7 +51,7 @@ func TestDynv6UpdateRejectsNonDynv6Zone(t *testing.T) {
 func TestDynv6UpdateRequiresToken(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := UpdateDynv6(ctx, "http://127.0.0.1:1", "bamnlabs.dynv6.net", "", "203.0.113.9", ""); err == nil {
+	if err := UpdateDynv6(ctx, "http://127.0.0.1:1", "fixture-ocliv.dynv6.net", "", "203.0.113.9", ""); err == nil {
 		t.Fatal("empty token accepted")
 	}
 }
@@ -62,14 +62,14 @@ func TestDynv6TransportErrorHidesToken(t *testing.T) {
 	// returned error must never carry it.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := UpdateDynv6(ctx, "http://127.0.0.1:1", "bamnlabs.dynv6.net", "SECRETTOKEN", "203.0.113.9", "")
+	err := UpdateDynv6(ctx, "http://127.0.0.1:1", "fixture-ocliv.dynv6.net", "SECRETTOKEN", "203.0.113.9", "")
 	if err == nil {
 		t.Fatal("refused connection treated as success")
 	}
 	if strings.Contains(err.Error(), "SECRETTOKEN") {
 		t.Fatalf("token leaked into transport error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "bamnlabs.dynv6.net") {
+	if !strings.Contains(err.Error(), "fixture-ocliv.dynv6.net") {
 		t.Fatalf("sanitized error lost the zone context: %v", err)
 	}
 }
@@ -82,7 +82,7 @@ func TestDynv6UpdateErrorHidesToken(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := UpdateDynv6(ctx, srv.URL, "bamnlabs.dynv6.net", "SECRETTOKEN", "203.0.113.9", "")
+	err := UpdateDynv6(ctx, srv.URL, "fixture-ocliv.dynv6.net", "SECRETTOKEN", "203.0.113.9", "")
 	if err == nil {
 		t.Fatal("401 treated as success")
 	}
@@ -100,7 +100,7 @@ func TestDynv6EncodedTokenNeverLeaks(t *testing.T) {
 	encoded := []string{token, "tok%2Ben%2Fwith%3Dspecial%26chars+here", "tok%2Ben%2Fwith%3Dspecial%26chars%20here"}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := UpdateDynv6(ctx, "http://127.0.0.1:1", "bamnlabs.dynv6.net", token, "203.0.113.9", "")
+	err := UpdateDynv6(ctx, "http://127.0.0.1:1", "fixture-ocliv.dynv6.net", token, "203.0.113.9", "")
 	if err == nil {
 		t.Fatal("refused connection treated as success")
 	}
@@ -109,7 +109,7 @@ func TestDynv6EncodedTokenNeverLeaks(t *testing.T) {
 			t.Fatalf("token form leaked into transport error: %q in %v", form, err)
 		}
 	}
-	if !strings.Contains(err.Error(), "bamnlabs.dynv6.net") {
+	if !strings.Contains(err.Error(), "fixture-ocliv.dynv6.net") {
 		t.Fatalf("sanitized error lost the zone context: %v", err)
 	}
 	if !strings.Contains(err.Error(), "connection refused") {
@@ -121,7 +121,7 @@ func TestDynv6EncodedTokenNeverLeaks(t *testing.T) {
 		_, _ = w.Write([]byte("bad auth for token=tok%2Ben%2Fwith%3Dspecial%26chars+here"))
 	}))
 	defer srv.Close()
-	err = UpdateDynv6(ctx, srv.URL, "bamnlabs.dynv6.net", token, "203.0.113.9", "")
+	err = UpdateDynv6(ctx, srv.URL, "fixture-ocliv.dynv6.net", token, "203.0.113.9", "")
 	if err == nil {
 		t.Fatal("401 treated as success")
 	}

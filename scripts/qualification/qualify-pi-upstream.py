@@ -3,9 +3,12 @@
 
 import json
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Lock
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 state = {"execs": 0, "last_auth_present": False, "last_sub": None, "last_route": None}
+state_lock = Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -24,7 +27,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/__tally__":
             self.send_error(404)
             return
-        self.send_json(state)
+        with state_lock:
+            snapshot = dict(state)
+        self.send_json(snapshot)
 
     def do_POST(self):
         if self.path != "/mcp":
@@ -39,11 +44,29 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             self.send_error(400)
             return
-        state["execs"] += 1
-        state["last_auth_present"] = bool(self.headers.get("Authorization"))
-        state["last_sub"] = self.headers.get("X-Ocliv-Upstream-Sub")
-        state["last_route"] = self.headers.get("X-Ocliv-Route")
+        with state_lock:
+            state["execs"] += 1
+            state["last_auth_present"] = bool(self.headers.get("Authorization"))
+            state["last_sub"] = self.headers.get("X-Ocliv-Upstream-Sub")
+            state["last_route"] = self.headers.get("X-Ocliv-Route")
         method = request.get("method")
+        if method == "tools/call" and request.get("params", {}).get("name") == "hold_for_access_expiry":
+            with state_lock:
+                state["expiry_hold_released"] = False
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'event: message\ndata: {"started":true}\n\n')
+            self.wfile.flush()
+            time.sleep(15)
+            with state_lock:
+                state["expiry_hold_released"] = True
+            try:
+                self.wfile.write(b'event: message\ndata: {"finished":true}\n\n')
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if method == "tools/list":
             result = {"tools": [{
                 "name": "ping",
@@ -59,4 +82,4 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 28099
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

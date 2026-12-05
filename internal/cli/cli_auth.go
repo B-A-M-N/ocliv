@@ -41,13 +41,14 @@ const (
 )
 
 type keyRotationPendingJournal struct {
-	RelayURL          string          `json:"relay_url"`
-	OldKeyID          string          `json:"old_key_id"`
-	NewKeyID          string          `json:"new_key_id"`
-	StagedKeyPath     string          `json:"staged_key_path"`
-	StartedAt         string          `json:"started_at"`
-	State             string          `json:"state"`
-	RecoveredServices map[string]bool `json:"recovered_services,omitempty"`
+	RelayURL            string          `json:"relay_url"`
+	OldKeyID            string          `json:"old_key_id"`
+	NewKeyID            string          `json:"new_key_id"`
+	StagedKeyPath       string          `json:"staged_key_path"`
+	StartedAt           string          `json:"started_at"`
+	State               string          `json:"state"`
+	RecoveredServices   map[string]bool `json:"recovered_services,omitempty"`
+	RecoveredServiceIDs map[string]bool `json:"recovered_service_ids,omitempty"`
 }
 
 // Fault-injection hooks for crash-consistency tests (A2).
@@ -925,12 +926,9 @@ func advanceKeyRotation(j keyRotationPendingJournal, keyPath, journalPath string
 	if j.State == rotStateLocalKeyCommitted {
 		for _, svc := range svcs {
 			if svc.Identity != nil && svc.Identity.OwnerKeyID == j.OldKeyID {
-				if _, uerr := svcStore.UpdateCAS(svc.Name, svc.Revision, func(r *config.ServiceRecord) error {
-					if r.Identity != nil && r.Identity.OwnerKeyID == j.OldKeyID {
-						r.Identity.OwnerKeyID = j.NewKeyID
-					}
-					return nil
-				}); uerr != nil {
+				// OCL-R11-002: Update service owner-key metadata inside the
+				// canonical per-service operation lock bound to immutable ServiceID.
+				if uerr := executeCoordinatedKeyRotateOwnerRebind(svcStore, svc.Profile, svc.Name, svc.Identity.ServiceID, j.OldKeyID, j.NewKeyID); uerr != nil {
 					return fmt.Errorf("updating owner key for service %q: %w", svc.Name, uerr)
 				}
 			}
@@ -942,29 +940,41 @@ func advanceKeyRotation(j keyRotationPendingJournal, keyPath, journalPath string
 		}
 	}
 
-	// Step 3 (A7): PUBLISHERS_RESTARTED — restart each DesiredEnabled publisher
-	// not yet verified under NewKeyID, then prove authoritative ownership and
-	// live attachment via signed relay state under NewKeyID. Persist per-service
-	// recovery progress so retries never disturb already-recovered services.
+	// Step 3 (A7 / OCL-R11-002): PUBLISHERS_RESTARTED — route publisher
+	// reattachment through canonical lifecycle authority bound to immutable
+	// ServiceID, NewKeyID, PublicationID, and live DesiredEnabled, tracking
+	// recovery by immutable ServiceID so disabled or replaced services are
+	// never restarted.
 	if j.State == rotStateServiceMetadataRebound {
 		if j.RecoveredServices == nil {
 			j.RecoveredServices = map[string]bool{}
+		}
+		if j.RecoveredServiceIDs == nil {
+			j.RecoveredServiceIDs = map[string]bool{}
 		}
 		var restartErrs []string
 		for _, svc := range svcs {
 			if svc.DesiredState != config.DesiredEnabled || svc.SystemdUnit == "" {
 				continue
 			}
-			if j.RecoveredServices[svc.Name] {
+			svcID := ""
+			if svc.Identity != nil {
+				svcID = svc.Identity.ServiceID
+			}
+			if (svcID != "" && j.RecoveredServiceIDs[svcID]) || (svcID == "" && j.RecoveredServices[svc.Name]) {
 				continue
 			}
-			if outStr, rerr := ops.systemctl("restart", svc.SystemdUnit); rerr != nil {
-				restartErrs = append(restartErrs, fmt.Sprintf("%s (%s): restart failed: %v %s", svc.Name, svc.SystemdUnit, rerr, strings.TrimSpace(outStr)))
+			restarted, rerr := executeCoordinatedKeyRotateRestart(svcStore, svc, svcID, svc.PublicationID, j.RelayURL, newKey, j.NewKeyID, ops)
+			if rerr != nil {
+				restartErrs = append(restartErrs, fmt.Sprintf("%s (%s): %v", svc.Name, svc.SystemdUnit, rerr))
 				continue
 			}
-			if verr := verifyRotatedPublisher(j.RelayURL, newKey, j.NewKeyID, svc, ops); verr != nil {
-				restartErrs = append(restartErrs, fmt.Sprintf("%s (%s): post-rotation verification failed: %v", svc.Name, svc.SystemdUnit, verr))
+			if !restarted {
+				// Service was disabled, removed, or replaced concurrently; skip safely.
 				continue
+			}
+			if svcID != "" {
+				j.RecoveredServiceIDs[svcID] = true
 			}
 			j.RecoveredServices[svc.Name] = true
 			if werr := keyRotateJournalWriteFn(journalPath, j); werr != nil {

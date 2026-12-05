@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { constants as fsConstants, accessSync, chmodSync, lstatSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
+import { readSecureFileSync } from './secure-file.mjs';
 
 export class PublisherError extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -58,13 +59,13 @@ export function parseService(raw) {
 
 function readUpstreamToken(path) {
   if (!path) return null;
-  let st;
-  try { st = lstatSync(path); } catch { throw new PublisherError('INVALID_CONFIG', 'Configured upstream credential is unavailable'); }
-  if (!st.isFile() || (st.mode & 0o077) !== 0) {
-    throw new PublisherError('INVALID_CONFIG', 'Configured upstream credential must be a regular owner-only file');
+  let content;
+  try {
+    content = readSecureFileSync(path, { maxBytes: 8192, label: 'Configured upstream credential' }).content;
+  } catch (err) {
+    throw new PublisherError('INVALID_CONFIG', err?.message || 'Configured upstream credential is unavailable');
   }
-  let token;
-  try { token = readFileSync(path, 'utf8').trim(); } catch { throw new PublisherError('INVALID_CONFIG', 'Configured upstream credential is unavailable'); }
+  const token = content.trim();
   if (!token || /[\r\n]/.test(token)) throw new PublisherError('INVALID_CONFIG', 'Configured upstream credential is empty or malformed');
   return token;
 }

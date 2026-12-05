@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/control"
 	"github.com/B-A-M-N/ocliv/internal/relay"
 	"github.com/B-A-M-N/ocliv/internal/store"
+	pkginstall "github.com/B-A-M-N/ocliv/packaging/install"
 )
 
 // cmdDevice is the operator-facing device enrollment and management command:
@@ -133,25 +135,31 @@ func buildSSHCommandString(args ...string) string {
 	return strings.Join(quoted, " ")
 }
 
+// sshResolveOclivBin is a POSIX-shell snippet that resolves the installed
+// ocliv binary using explicit if/elif/else control flow (avoiding &&/||
+// left-to-right precedence bugs, OCL-RR-001) and exits 127 if not found.
+const sshResolveOclivBin = `if command -v ocliv >/dev/null 2>&1; then bin=$(command -v ocliv); elif [ -x "$HOME/.local/bin/ocliv" ]; then bin="$HOME/.local/bin/ocliv"; elif [ -x /usr/local/bin/ocliv ]; then bin=/usr/local/bin/ocliv; else printf '%s\n' 'Ocliv is not installed' >&2; exit 127; fi`
+
 // buildSSHLoginCommand builds the remote command string for `ocliv login`
-// reading the one-time enrollment code from stdin.
+// reading the one-time enrollment code from stdin. Non-interactive SSH shells
+// often omit ~/.local/bin from PATH, so resolve the installed binary explicitly
+// before invoking login (OCL-REL-005, OCL-RR-001).
 func buildSSHLoginCommand(relayURL, profile string) string {
-	args := []string{"ocliv", "login", "--relay", relayURL, "--code-file", "-"}
+	args := []string{"login", "--relay", relayURL, "--code-file", "-"}
 	if profile != "" {
 		args = append(args, "--profile", profile)
 	}
-	return buildSSHCommandString(args...)
+	return fmt.Sprintf(`%s; "$bin" %s`, sshResolveOclivBin, buildSSHCommandString(args...))
 }
 
 // buildSSHInstallCommand builds a POSIX-shell-safe remote command string that
-// downloads the signed client bootstrap script to a temporary file, verifies
-// download success before execution, runs it with quoted arguments, and cleans
-// up the temporary file on exit.
+// writes the CLI-embedded, release-bound install-client.sh bytes received on
+// stdin into a temporary file, executes it with quoted arguments matching the
+// unified install-client.sh contract, and cleans up on exit (OCL-R3-001).
+// No external unverified bootstrap URL is fetched on the remote host.
 func buildSSHInstallCommand(relayURL string) string {
-	installURL := strings.TrimRight(relayURL, "/") + "/install-client.sh"
 	return fmt.Sprintf(
-		`tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && curl -fsSL %s -o "$tmp" && sh "$tmp" --relay %s --yes`,
-		shellQuote(installURL),
+		`tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && cat > "$tmp" && sh "$tmp" --relay %s --yes`,
 		shellQuote(relayURL),
 	)
 }
@@ -347,7 +355,8 @@ func enrollSSHDevice(dataDir, relayURL, tenant, target, profile string, autoInst
 			return apperr.ExitInternal
 		}
 		// SSH works, check again interactively in case SSH needed a passphrase/agent.
-		binCheck := exec.Command("ssh", "--", target, "command -v ocliv >/dev/null 2>&1")
+		// Reuse the exact same binary resolution rules as buildSSHLoginCommand (OCL-RR-001).
+		binCheck := exec.Command("ssh", "--", target, sshResolveOclivBin)
 		if binErr := binCheck.Run(); binErr != nil {
 			if !autoInstall {
 				fmt.Fprintf(os.Stderr, "device add: `ocliv` is not installed on %s.\n", target)
@@ -355,7 +364,7 @@ func enrollSSHDevice(dataDir, relayURL, tenant, target, profile string, autoInst
 				return apperr.ExitCLIValidation
 			}
 			installCmd := exec.Command("ssh", "--", target, buildSSHInstallCommand(relayURL))
-			installCmd.Stdin = os.Stdin
+			installCmd.Stdin = bytes.NewReader(pkginstall.ClientBootstrapScript)
 			installCmd.Stdout = os.Stdout
 			installCmd.Stderr = os.Stderr
 			if ierr := installCmd.Run(); ierr != nil {

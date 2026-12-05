@@ -13,7 +13,7 @@ Usage:
 In default (release) mode, --release-dir with a production-signed bundle is REQUIRED
 and ANY skipped gate is treated as a failure.
 """
-import argparse, atexit, base64, datetime, hashlib, http.server, json, os, platform, re, shutil, signal
+import argparse, atexit, base64, datetime, hashlib, http.client, http.server, json, os, platform, re, shutil, signal
 import socket, stat, subprocess, sys, tempfile, threading, time
 import urllib.request, urllib.error, urllib.parse
 
@@ -22,9 +22,22 @@ parser.add_argument("--smoke", action="store_true", help="non-release isolated s
 parser.add_argument("--release-dir", default="", help="directory containing signed release-manifest.json, .sig, and binary artifacts (REQUIRED in default strict mode)")
 parser.add_argument("--receipt-out", default="", help="optional path to write provenance-bound JSON qualification receipt")
 parser.add_argument("--keep-workdir", action="store_true", help="debug-only: keep ephemeral secret workdir on exit (prints warning)")
+parser.add_argument("--port-offset", type=int, default=0, help="Offset all reserved loopback ports to coexist with other isolated runs")
+parser.add_argument("--observe-oauth-access-expiry", action="store_true",
+                    help="Wait for the genuine runtime-issued OAuth access token to expire (about one hour)")
+parser.add_argument("--grant-scope-probe-binary", default="",
+                    help="Run the signed grant-scope mutation scenario with a local fixture control client")
 ARGS = parser.parse_args()
+if ARGS.smoke and (ARGS.observe_oauth_access_expiry or ARGS.grant_scope_probe_binary):
+    parser.error("OAuth boundary observations require a signed release bundle")
+if not 0 <= ARGS.port_offset <= 5536:
+    parser.error("--port-offset must keep the loopback ports in range (0..5536)")
+MAIN_PORT, CAP_PORT, MAIN_HEALTH, CAP_HEALTH, UPSTREAM_PORT, CALLBACK_PORT = (
+    base + ARGS.port_offset for base in (28080, 28082, 28085, 28086, 28099, 59999)
+)
 
 S = os.path.dirname(os.path.realpath(__file__))
+QUAL_STARTED_AT = datetime.datetime.now(datetime.timezone.utc).isoformat()
 WORK_DIR = tempfile.mkdtemp(prefix="ocliv-qual-work-")
 os.chmod(WORK_DIR, 0o700)
 BIN = os.path.join(S, "ocliv-arm64")
@@ -35,10 +48,11 @@ if not os.path.exists(BIN):
             break
 DB = os.path.join(WORK_DIR, "relay-data-fresh")
 UPSTREAM = os.path.join(S, "mcp_upstream.py")
-BASE = "http://127.0.0.1:28080"
-HOST = "127.0.0.1:28080"
-RES = "https://127.0.0.1:28080"
-CB = "http://127.0.0.1:59999/cb"
+BASE = f"http://127.0.0.1:{MAIN_PORT}"
+HOST = f"127.0.0.1:{MAIN_PORT}"
+RES = f"https://127.0.0.1:{MAIN_PORT}"
+CB = f"http://127.0.0.1:{CALLBACK_PORT}/cb"
+PUBLISHER_TTL = "2h" if ARGS.observe_oauth_access_expiry else "30m"
 PASS = []
 FAIL = []
 SKIP = []
@@ -156,10 +170,10 @@ def pkce():
 def tally():
     for _ in range(2):
         try:
-            r = urllib.request.urlopen("http://127.0.0.1:28099/__tally__", timeout=5)
+            r = urllib.request.urlopen(f"http://127.0.0.1:{UPSTREAM_PORT}/__tally__", timeout=5)
             return json.loads(r.read().decode())
         except Exception:
-            start_child(["python3", UPSTREAM, "28099"], os.path.join(WORK_DIR, "upstream.log"), env=ENV, required=[UPSTREAM, "28099"])
+            start_child([sys.executable, UPSTREAM, str(UPSTREAM_PORT)], os.path.join(WORK_DIR, "upstream.log"), env=ENV, required=[UPSTREAM, str(UPSTREAM_PORT)])
             time.sleep(1)
     return {"execs": -1}
 
@@ -181,7 +195,7 @@ os.chmod(ENV["HOME"], 0o700)
 
 
 def assert_ports_free():
-    for port in (28080, 28082, 28085, 28086, 28099, 59999):
+    for port in (MAIN_PORT, CAP_PORT, MAIN_HEALTH, CAP_HEALTH, UPSTREAM_PORT, CALLBACK_PORT):
         sock = socket.socket()
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -359,13 +373,13 @@ else:
 
 relay_args = [
     BIN, "relay", "serve",
-    "--listen=127.0.0.1:28080",
+    f"--listen=127.0.0.1:{MAIN_PORT}",
     "--domain=stage.local",
     "--relay-host=127.0.0.1",
     "--data=" + DB,
     "--mcp-host=127.0.0.1",
-    "--mcp-port=28080",
-    "--health-listen=127.0.0.1:28085",
+    f"--mcp-port={MAIN_PORT}",
+    f"--health-listen=127.0.0.1:{MAIN_HEALTH}",
     "--release-manifest=" + REL_MANIFEST_PATH,
     "--release-artifacts=" + RELEASE_DIR,
 ]
@@ -376,14 +390,14 @@ if REL_USE_DEV_UNSIGNED:
 elif os.path.exists(REL_SIG_PATH):
     relay_args.append("--release-manifest-sig=" + REL_SIG_PATH)
 
-relay_required = ["relay", "serve", "--listen=127.0.0.1:28080", "--data=" + DB]
+relay_required = ["relay", "serve", f"--listen=127.0.0.1:{MAIN_PORT}", "--data=" + DB]
 relay_proc = start_child(relay_args, os.path.join(WORK_DIR, "relay.log"), env=relay_env, required=relay_required)
 with open(os.path.join(WORK_DIR, "relay.pid"), "x", encoding="ascii") as f:
     f.write(str(relay_proc.pid) + "\n")
 os.chmod(os.path.join(WORK_DIR, "relay.pid"), 0o600)
 for _ in range(100):
     try:
-        urllib.request.urlopen("http://127.0.0.1:28085/health/live", timeout=1).close()
+        urllib.request.urlopen(f"http://127.0.0.1:{MAIN_HEALTH}/health/live", timeout=1).close()
         break
     except Exception:
         if relay_proc.poll() is not None:
@@ -392,10 +406,10 @@ for _ in range(100):
 else:
     raise RuntimeError("candidate relay health endpoint timed out")
 
-start_child(["python3", UPSTREAM, "28099"], os.path.join(WORK_DIR, "upstream.log"), env=ENV, required=[UPSTREAM, "28099"])
+start_child([sys.executable, UPSTREAM, str(UPSTREAM_PORT)], os.path.join(WORK_DIR, "upstream.log"), env=ENV, required=[UPSTREAM, str(UPSTREAM_PORT)])
 for _ in range(50):
     try:
-        urllib.request.urlopen("http://127.0.0.1:28099/__tally__", timeout=1).close()
+        urllib.request.urlopen(f"http://127.0.0.1:{UPSTREAM_PORT}/__tally__", timeout=1).close()
         break
     except Exception:
         time.sleep(0.1)
@@ -430,19 +444,19 @@ if not ra:
             pass
     if login.returncode:
         raise RuntimeError("staging login failed: " + login.stderr[:200])
-    start_child([BIN, "mcp", "publish", "--local", "http://127.0.0.1:28099/mcp", "--auth", "ocliv-managed", "--name", "qa", "--ttl", "30m", "--relay", BASE], os.path.join(WORK_DIR, "pub-qa.log"), env=ENV, required=["mcp", "publish", "--name", "qa"])
+    start_child([BIN, "mcp", "publish", "--local", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--auth", "ocliv-managed", "--name", "qa", "--ttl", PUBLISHER_TTL, "--relay", BASE], os.path.join(WORK_DIR, "pub-qa.log"), env=ENV, required=["mcp", "publish", "--name", "qa"])
     time.sleep(5)
     cr = db_routes()
     ra = cr[0] if cr else None
 if ra and not rb:
-    start_child([BIN, "mcp", "publish", "--local", "http://127.0.0.1:28099/mcp", "--auth", "ocliv-managed", "--name", "qb", "--ttl", "30m", "--relay", BASE], os.path.join(WORK_DIR, "pub-qb.log"), env=ENV, required=["mcp", "publish", "--name", "qb"])
+    start_child([BIN, "mcp", "publish", "--local", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--auth", "ocliv-managed", "--name", "qb", "--ttl", PUBLISHER_TTL, "--relay", BASE], os.path.join(WORK_DIR, "pub-qb.log"), env=ENV, required=["mcp", "publish", "--name", "qb"])
     time.sleep(5)
     cr = db_routes()
     rb = cr[1] if len(cr) > 1 else None
 print("ra", ra, "rb", rb)
 check("A: two distinct managed routes active", bool(ra and rb and ra != rb), f"A={ra} B={rb}")
 
-_sk_create = socket.create_connection(("127.0.0.1", 28085), 3)
+_sk_create = socket.create_connection(("127.0.0.1", MAIN_HEALTH), 3)
 _sk_create.sendall(b"GET /health/live HTTP/1.0\r\nHost: x\r\n\r\n")
 _lv = _sk_create.recv(200).decode()
 _sk_create.close()
@@ -496,7 +510,7 @@ def token(route, form):
 
 
 def approve(cid, route):
-    ap = sh([BIN, "authz", "approve", "--data", DB, "--client", cid, "--tenant", "t1", "--route", route], ENV)
+    ap = sh([BIN, "authz", "approve", "--data", DB, "--client", cid, "--tenant", "t1", "--route", route, "--legacy-pairing"], ENV)
     ls = ap.stdout.splitlines()
     for i, l in enumerate(ls):
         if l.startswith("Pairing secret"):
@@ -588,7 +602,7 @@ st, b, loc, cx = consent(ra, cidA, ch2, pair2, cch2)
 check("D: consent challenge replay rejected", not cx, "st=" + str(st))
 
 print("== Phase D2: native transaction-bound operator authorization E2E (zero pairing secrets) ==")
-_nat_add = sh([BIN, "service", "add", "qa", "--attach", "http://127.0.0.1:28099/mcp", "--relay", BASE], ENV)
+_nat_add = sh([BIN, "service", "add", "qa", "--attach", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--relay", BASE], ENV)
 check("D2.1: register local service record for native approve", _nat_add.returncode == 0, _nat_add.stderr[:80])
 _nat_wait = sh([BIN, "service", "approve", "qa", "--json"], ENV)
 _nat_wait_ok = False
@@ -646,22 +660,36 @@ check("D2.11: conflicting --challenge + --direct rejected", _nat_conf.returncode
 
 _nat_deny = sh([BIN, "service", "approve", "qa", "--challenge", cchN1 or "", "--deny", "--json"], ENV)
 check("D2.12: signed operator deny succeeds", _nat_deny.returncode == 0 and '"denied"' in _nat_deny.stdout, f"rc={_nat_deny.returncode}")
-stDenyC, _, hdrDenyC = http_req("POST", "/r/" + ra + "/oauth/consent/complete", urllib.parse.urlencode({"challenge": cchN1 or ""}), {"Content-Type": "application/x-www-form-urlencoded"})
-check("D2.13: denied tx completes with access_denied redirect", stDenyC == 302 and "error=access_denied" in hdrDenyC.get("Location", ""), f"st={stDenyC}")
+def _extract_cookie_pair(hdrs):
+    for k, v in hdrs.items():
+        if k.lower() == "set-cookie" and "ocliv_cns_" in v:
+            return v.split(";", 1)[0].strip()
+    return ""
+
+_ckN1 = _extract_cookie_pair(hdrN1)
+_deny_hdrs = {"Content-Type": "application/x-www-form-urlencoded"}
+if _ckN1:
+    _deny_hdrs["Cookie"] = _ckN1
+stDenyC, _, hdrDenyC = http_req("POST", "/r/" + ra + "/oauth/consent/complete", urllib.parse.urlencode({"challenge": cchN1 or ""}), _deny_hdrs)
+check("D2.13: denied tx completes with access_denied redirect", stDenyC == 303 and "error=access_denied" in hdrDenyC.get("Location", ""), f"st={stDenyC}")
 
 # Now approve tx #2 via signed management channel without any pairing secret.
 verN2, chN2 = pkce()
-stN2, pageN2, _ = authorize(ra, cidNat, chN2)
+stN2, pageN2, hdrN2 = authorize(ra, cidNat, chN2)
 cchN2 = challenge_of(pageN2)
+_ckN2 = _extract_cookie_pair(hdrN2)
 _nat_app = sh([BIN, "service", "approve", "qa", "--challenge", cchN2 or "", "--json"], ENV)
 check("D2.14: signed operator approve succeeds (no pairing secret)", _nat_app.returncode == 0 and '"approved"' in _nat_app.stdout and "pairing_secret" not in _nat_app.stdout, f"rc={_nat_app.returncode}")
 stCSA, bCSA, _ = http_req("GET", "/r/" + ra + "/oauth/consent/status?challenge=" + urllib.parse.quote(cchN2 or ""))
 check("D2.15: consent status transitions to approved", stCSA == 200 and '"approved"' in bCSA, f"st={stCSA}")
-stComp, _, hdrComp = http_req("POST", "/r/" + ra + "/oauth/consent/complete", urllib.parse.urlencode({"challenge": cchN2 or ""}), {"Content-Type": "application/x-www-form-urlencoded"})
+_comp_hdrs = {"Content-Type": "application/x-www-form-urlencoded"}
+if _ckN2:
+    _comp_hdrs["Cookie"] = _ckN2
+stComp, _, hdrComp = http_req("POST", "/r/" + ra + "/oauth/consent/complete", urllib.parse.urlencode({"challenge": cchN2 or ""}), _comp_hdrs)
 _compLoc = hdrComp.get("Location", "")
 _compQs = urllib.parse.parse_qs(urllib.parse.urlparse(_compLoc).query) if _compLoc else {}
 _natCode = _compQs.get("code", [None])[0]
-check("D2.16: POST consent complete issues PKCE code + state + RFC 9207 iss", stComp == 302 and bool(_natCode) and _compQs.get("state", [None])[0] == "st" and bool(_compQs.get("iss", [None])[0]), f"st={stComp}")
+check("D2.16: POST consent complete issues PKCE code + state + RFC 9207 iss", stComp == 303 and bool(_natCode) and _compQs.get("state", [None])[0] == "st" and bool(_compQs.get("iss", [None])[0]), f"st={stComp}")
 stCompRep, _, _ = http_req("POST", "/r/" + ra + "/oauth/consent/complete", urllib.parse.urlencode({"challenge": cchN2 or ""}), {"Content-Type": "application/x-www-form-urlencoded"})
 check("D2.17: consent complete replay rejected (400)", stCompRep == 400, f"st={stCompRep}")
 
@@ -674,6 +702,80 @@ check("D2.19: native token executes authenticated MCP tools/call", stNM == 200 a
 stNR, tokN2 = token(ra, {"grant_type": "refresh_token", "refresh_token": rtN or "", "client_id": cidNat, "resource": RES + "/r/" + ra + "/mcp"})
 atN2, rtN2 = tokN2.get("access_token"), tokN2.get("refresh_token")
 check("D2.20: native refresh rotation succeeds", stNR == 200 and bool(atN2) and bool(rtN2), f"st={stNR}")
+def observe_held_oauth_exchange(access_token, action):
+    body = json.dumps({"jsonrpc": "2.0", "id": "oauth-boundary", "method": "tools/call",
+                       "params": {"name": "hold_for_access_expiry", "arguments": {}}}).encode()
+    req = urllib.request.Request(BASE + "/r/" + ra + "/mcp", data=body,
+                                 headers={"Host": HOST, "Authorization": "Bearer " + access_token,
+                                          "Accept": "application/json, text/event-stream",
+                                          "Content-Type": "application/json"}, method="POST")
+    with OP.open(req, timeout=12) as response:
+        initial = response.readline() + response.readline() + response.readline()
+        if response.status != 200 or b'"started":true' not in initial:
+            raise RuntimeError("OAuth client did not observe the opening event")
+        action()
+        try:
+            response.read()
+        except http.client.IncompleteRead as exc:
+            if b'"finished":true' not in exc.partial:
+                return type(exc).__name__
+    return "clean completion"
+
+
+if ARGS.observe_oauth_access_expiry or ARGS.grant_scope_probe_binary:
+    if stNR != 200 or not atN2:
+        raise RuntimeError("OAuth boundary checks require a newly issued access token")
+    encoded_claims = atN2.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(encoded_claims + "=" * (-len(encoded_claims) % 4)))
+if ARGS.grant_scope_probe_binary:
+    original_scopes = claims.get("scope", "")
+    if set(original_scopes.split()) != {"mcp:tools", "offline_access"}:
+        raise RuntimeError("expected the fixture OAuth token to carry tool and offline scopes")
+    key_file = os.path.join(ENV["HOME"], ".config", "ocliv", "agent.key")
+    probe = [os.path.realpath(ARGS.grant_scope_probe_binary), BASE, key_file, ra, cidNat]
+
+    def narrow_grant():
+        result = sh(probe + ["mcp:tools"], ENV)
+        if result.returncode != 0:
+            raise RuntimeError("fixture grant-scope update failed: " + result.stderr[:160])
+
+    before = time.monotonic()
+    outcome = observe_held_oauth_exchange(atN2, narrow_grant)
+    elapsed = time.monotonic() - before
+    arrival_count = tally()["execs"]
+    status, _ = tools(ra, atN2)
+    check("D2.scope: narrowed grant interrupts held response and denies fresh admission",
+          outcome == "IncompleteRead" and elapsed <= 5 and status == 401
+          and tally()["execs"] == arrival_count and tally().get("expiry_hold_released") is False,
+          f"completion={outcome} elapsed_sec={elapsed:.3f} status={status}")
+    sibling_status, _ = tools(ra, at2)
+    check("D2.scope: independent sibling grant still performs MCP calls", sibling_status == 200,
+          f"status={sibling_status}")
+    restored = sh(probe + [original_scopes], ENV)
+    if restored.returncode != 0:
+        raise RuntimeError("could not restore the disposable grant for its remaining checks")
+
+if ARGS.observe_oauth_access_expiry:
+    expires = claims["exp"]
+    wait = expires - time.time() - 3
+    if not 0 < wait <= 3600:
+        raise RuntimeError("OAuth expiry check did not get the expected fresh runtime token")
+    print("OAUTH_EXPIRY_WAIT_UNTIL", datetime.datetime.fromtimestamp(expires, datetime.timezone.utc).isoformat(), flush=True)
+    time.sleep(wait)
+    error = observe_held_oauth_exchange(atN2, lambda: None)
+    completed = time.time()
+    observed = tally()
+    check("D2.22: natural OAuth access expiry truncates held response",
+          error == "IncompleteRead" and 0 <= completed - expires <= 5 and observed.get("expiry_hold_released") is False,
+          f"completion={error} elapsed_from_expiry_sec={completed - expires:.3f}")
+    after, _ = tools(ra, atN2)
+    check("D2.23: naturally expired OAuth access token denied before upstream",
+          after == 401 and tally()["execs"] == observed["execs"], f"status={after}")
+    # Use a fresh token to keep the following revoke assertion independent.
+    stNR, tokN2 = token(ra, {"grant_type": "refresh_token", "refresh_token": rtN2 or "",
+                           "client_id": cidNat, "resource": RES + "/r/" + ra + "/mcp"})
+    atN2, rtN2 = tokN2.get("access_token"), tokN2.get("refresh_token")
+    check("D2.24: refresh restores access after natural OAuth token expiry", stNR == 200 and bool(atN2) and bool(rtN2))
 _nat_rev = sh([BIN, "authz", "revoke", "--data", DB, "--client", cidNat, "--tenant", "t1", "--route", ra], ENV)
 stNRevM, _ = tools(ra, atN2)
 stNRevR, _ = token(ra, {"grant_type": "refresh_token", "refresh_token": rtN2 or "", "client_id": cidNat, "resource": RES + "/r/" + ra + "/mcp"})
@@ -736,7 +838,7 @@ try:
         _dkp = _dbk.stdout.strip().split()
         check("F7: enrolled key active in pair-test tenant", len(_dkp) == 2 and _dkp[0] == "pair-test" and _dkp[1] == "active", "db=" + _dbk.stdout.strip())
         # F8: real publisher attach using the newly paired identity
-        _pair_pub_proc = start_child([BIN, "mcp", "publish", "--local", "http://127.0.0.1:28099/mcp", "--auth", "ocliv-managed", "--name", "pair-pub", "--ttl", "10m", "--relay", BASE], os.path.join(WORK_DIR, "pub-pair.log"), env=_pair_env, required=["mcp", "publish", "--name", "pair-pub"])
+        _pair_pub_proc = start_child([BIN, "mcp", "publish", "--local", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--auth", "ocliv-managed", "--name", "pair-pub", "--ttl", "10m", "--relay", BASE], os.path.join(WORK_DIR, "pub-pair.log"), env=_pair_env, required=["mcp", "publish", "--name", "pair-pub"])
         _attached = False
         for _ in range(30):
             _rc = sh(["python3", "-c", "import sqlite3;c=sqlite3.connect('" + DB + "/ocliv.db');print(c.execute(\"SELECT COUNT(*) FROM leases WHERE tenant_id='pair-test' AND status='ACTIVE'\").fetchone()[0])"]).stdout.strip()
@@ -884,25 +986,25 @@ else:
 print("== Phase H: real capacity saturation (--max-publisher-sessions=2, --max-http-streams=2, --max-ws-streams=2) ==")
 _cap_db = os.path.join(WORK_DIR, "relay-cap-db")
 os.makedirs(_cap_db, mode=0o700, exist_ok=True)
-_cap_base = "http://127.0.0.1:28082"
+_cap_base = f"http://127.0.0.1:{CAP_PORT}"
 _cap_args = [
     BIN, "relay", "serve",
-    "--listen=127.0.0.1:28082",
+    f"--listen=127.0.0.1:{CAP_PORT}",
     "--domain=cap.local",
     "--relay-host=127.0.0.1",
     "--data=" + _cap_db,
     "--mcp-host=127.0.0.1",
-    "--mcp-port=28082",
-    "--health-listen=127.0.0.1:28086",
+    f"--mcp-port={CAP_PORT}",
+    f"--health-listen=127.0.0.1:{CAP_HEALTH}",
     "--max-publisher-sessions=2",
     "--max-http-streams=2",
     "--max-ws-streams=2",
 ]
-_cap_req = ["relay", "serve", "--listen=127.0.0.1:28082", "--data=" + _cap_db]
+_cap_req = ["relay", "serve", f"--listen=127.0.0.1:{CAP_PORT}", "--data=" + _cap_db]
 _cap_proc = start_child(_cap_args, os.path.join(WORK_DIR, "relay-cap.log"), required=_cap_req)
 for _ in range(80):
     try:
-        urllib.request.urlopen("http://127.0.0.1:28086/health/live", timeout=1).close()
+        urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/live", timeout=1).close()
         break
     except Exception:
         time.sleep(0.1)
@@ -930,12 +1032,12 @@ try:
     h2, e2 = _enroll_cap_pub(2)
     h3, e3 = _enroll_cap_pub(3)
     _cap_homes = [h1, h2, h3]
-    p1 = start_child([BIN, "mcp", "publish", "--local", "http://127.0.0.1:28099/mcp", "--auth", "ocliv-managed", "--name", "cap1", "--ttl", "10m", "--relay", _cap_base], os.path.join(WORK_DIR, "cap-pub1.log"), env=e1, required=["mcp", "publish", "--name", "cap1"])
-    p2 = start_child([BIN, "mcp", "publish", "--local", "http://127.0.0.1:28099/mcp", "--auth", "ocliv-managed", "--name", "cap2", "--ttl", "10m", "--relay", _cap_base], os.path.join(WORK_DIR, "cap-pub2.log"), env=e2, required=["mcp", "publish", "--name", "cap2"])
+    p1 = start_child([BIN, "mcp", "publish", "--local", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--auth", "ocliv-managed", "--name", "cap1", "--ttl", "10m", "--relay", _cap_base], os.path.join(WORK_DIR, "cap-pub1.log"), env=e1, required=["mcp", "publish", "--name", "cap1"])
+    p2 = start_child([BIN, "mcp", "publish", "--local", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--auth", "ocliv-managed", "--name", "cap2", "--ttl", "10m", "--relay", _cap_base], os.path.join(WORK_DIR, "cap-pub2.log"), env=e2, required=["mcp", "publish", "--name", "cap2"])
     _two_up = False
     for _ in range(30):
         try:
-            _st_json = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+            _st_json = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
             if _st_json.get("active_sessions", 0) >= 2:
                 _two_up = True
                 break
@@ -945,23 +1047,23 @@ try:
     check("H1: 2 publishers admitted up to --max-publisher-sessions=2", _two_up, f"status={_st_json if _two_up else 'timeout'}")
     # Start 3rd publisher — must be rejected (503) while 2 are active.
     _p3_log = os.path.join(WORK_DIR, "cap-pub3.log")
-    p3 = start_child([BIN, "mcp", "publish", "--local", "http://127.0.0.1:28099/mcp", "--auth", "ocliv-managed", "--name", "cap3", "--ttl", "10m", "--relay", _cap_base], _p3_log, env=e3, required=["mcp", "publish", "--name", "cap3"])
+    p3 = start_child([BIN, "mcp", "publish", "--local", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--auth", "ocliv-managed", "--name", "cap3", "--ttl", "10m", "--relay", _cap_base], _p3_log, env=e3, required=["mcp", "publish", "--name", "cap3"])
     time.sleep(3)
-    _st3 = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+    _st3 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
     _p3_txt = open(_p3_log, encoding="utf-8", errors="replace").read() if os.path.exists(_p3_log) else ""
     check("H2: 3rd publisher rejected before WS upgrade (503 / sessions stay 2)", _st3.get("active_sessions") == 2 and ("503" in _p3_txt or "capacity" in _p3_txt.lower() or p3.poll() is not None), f"active={_st3.get('active_sessions')} rc={p3.poll()}")
     # Verify /health/ready stays 200 while publisher sessions are saturated (process_ready=True, sessions_ready=False)
     # and all 3 configured limits (http=2, ws=2, sessions=2) are exposed accurately on loopback /health/status.
-    _ready_st = urllib.request.urlopen("http://127.0.0.1:28086/health/ready", timeout=2).status
+    _ready_st = urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/ready", timeout=2).status
     check("H2b: /health/ready stays 200 during saturation & all 3 limits exposed", _ready_st == 200 and _st3.get("max_http_streams") == 2 and _st3.get("max_ws_streams") == 2 and _st3.get("max_publisher_sessions") == 2, f"ready={_ready_st} limits=({_st3.get('max_http_streams')},{_st3.get('max_ws_streams')},{_st3.get('max_publisher_sessions')})")
     # Stop p1, verify slot releases and p3 (or fresh pub) can now connect cleanly.
     stop_pid(p1.pid, BIN, ["mcp", "publish", "--name", "cap1"])
     p1.wait(timeout=8)
     _re_admitted = False
     if p3.poll() is not None:
-        p3 = start_child([BIN, "mcp", "publish", "--local", "http://127.0.0.1:28099/mcp", "--auth", "ocliv-managed", "--name", "cap3b", "--ttl", "10m", "--relay", _cap_base], os.path.join(WORK_DIR, "cap-pub3b.log"), env=e3, required=["mcp", "publish", "--name", "cap3b"])
+        p3 = start_child([BIN, "mcp", "publish", "--local", f"http://127.0.0.1:{UPSTREAM_PORT}/mcp", "--auth", "ocliv-managed", "--name", "cap3b", "--ttl", "10m", "--relay", _cap_base], os.path.join(WORK_DIR, "cap-pub3b.log"), env=e3, required=["mcp", "publish", "--name", "cap3b"])
     for _ in range(30):
-        _st4 = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+        _st4 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
         _lcnt = sh(["python3", "-c", "import sqlite3;c=sqlite3.connect('" + _cap_db + "/ocliv.db');print(c.execute(\"SELECT COUNT(*) FROM leases WHERE label IN ('cap3','cap3b') AND status='ACTIVE'\").fetchone()[0])"]).stdout.strip()
         if _lcnt.isdigit() and int(_lcnt) >= 1 and _st4.get("active_sessions") == 2:
             _re_admitted = True
@@ -1071,20 +1173,20 @@ try:
         _ht2.start()
         _h_sat = False
         for _ in range(40):
-            _hs = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+            _hs = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
             if _hs.get("active_http_streams") == 2:
                 _h_sat = True
                 break
             time.sleep(0.1)
         _h3_st, _, _ = http_req("GET", "/hold-http", host=_stream_host, base=_cap_base)
-        _h_ready = urllib.request.urlopen("http://127.0.0.1:28086/health/ready", timeout=2).status
+        _h_ready = urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/ready", timeout=2).status
         _http_release.set()
         _ht1.join(timeout=10)
         _ht2.join(timeout=10)
         _h4_st, _, _ = http_req("GET", "/fast", host=_stream_host, base=_cap_base)
         _h_zero = False
         for _ in range(30):
-            _hs2 = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+            _hs2 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
             if _hs2.get("active_http_streams") == 0:
                 _h_zero = True
                 break
@@ -1097,7 +1199,7 @@ try:
 
         # H5: Hold 2 WebSocket upgrades open -> 3rd gets 503 while /health/ready == 200 -> close 1 -> 4th gets 101 -> close all -> 0.
         def _open_ws():
-            sk = socket.create_connection(("127.0.0.1", 28082), timeout=5)
+            sk = socket.create_connection(("127.0.0.1", CAP_PORT), timeout=5)
             key = base64.b64encode(os.urandom(16)).decode()
             req = (
                 f"GET /hold-ws HTTP/1.1\r\n"
@@ -1127,18 +1229,18 @@ try:
             _ws_socks.append(_s2)
             _w_sat = False
             for _ in range(40):
-                _ws_st = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+                _ws_st = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
                 if _ws_st.get("active_ws_streams") == 2:
                     _w_sat = True
                     break
                 time.sleep(0.1)
             _s3, _l3 = _open_ws()
             _s3.close()
-            _w_ready = urllib.request.urlopen("http://127.0.0.1:28086/health/ready", timeout=2).status
+            _w_ready = urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/ready", timeout=2).status
             _s1.close()
             _ws_socks.remove(_s1)
             for _ in range(30):
-                _ws_st2 = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+                _ws_st2 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
                 if _ws_st2.get("active_ws_streams") == 1:
                     break
                 time.sleep(0.1)
@@ -1149,7 +1251,7 @@ try:
             _ws_socks.clear()
             _w_zero = False
             for _ in range(40):
-                _ws_st3 = json.loads(urllib.request.urlopen("http://127.0.0.1:28086/health/status", timeout=2).read().decode())
+                _ws_st3 = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CAP_HEALTH}/health/status", timeout=2).read().decode())
                 if _ws_st3.get("active_ws_streams") == 0:
                     _w_zero = True
                     break
@@ -1271,9 +1373,69 @@ check("I6: retained stage dir matches strict public allowlist (zero raw logs/key
 
 _ephemeral_retained = bool(ARGS.keep_workdir) or (not _scratch_cleanup_ok)
 _bundle_art_path = os.path.join(RELEASE_DIR, ARTIFACT_NAME) if RELEASE_DIR else ""
+
+# OCL-R5-004: Verify the ACTUAL running systemd service process (/proc/<MainPID>/exe),
+# ActiveState, SubState, MainPID, and stable InvocationID — never trust /usr/local/bin/ocliv
+# on disk alone. When running isolated as a child process, report honest
+# systemd_hardening_scope="isolated-child-process" and systemd_hardening=None.
+def _collect_candidate_systemd_hardening(expected_bin_sha256, unit="ocliv-relay.service"):
+    props_list = [
+        "LoadState", "ActiveState", "SubState", "MainPID", "InvocationID", "ExecStart",
+        "User", "NoNewPrivileges", "ProtectSystem", "ProtectHome",
+        "PrivateTmp", "PrivateDevices", "ProtectKernelTunables", "ProtectKernelModules",
+        "ProtectControlGroups", "RestrictSUIDSGID", "CapabilityBoundingSet",
+        "UMask", "RestrictAddressFamilies",
+    ]
+    def _show(props):
+        proc = subprocess.run(
+            ["systemctl", "show", unit, "--property=" + ",".join(props)],
+            capture_output=True, text=True, timeout=10,
+        )
+        if proc.returncode != 0:
+            return None
+        out = {}
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+    try:
+        parsed = _show(props_list)
+        if (not parsed or parsed.get("LoadState") != "loaded" or
+                parsed.get("ActiveState") != "active" or
+                parsed.get("SubState") != "running"):
+            return None, "isolated-child-process"
+        main_pid = int(parsed.get("MainPID") or "0")
+        inv_before = parsed.get("InvocationID") or ""
+        if main_pid <= 0 or not inv_before:
+            return None, "isolated-child-process"
+        proc_exe = f"/proc/{main_pid}/exe"
+        if not os.path.exists(proc_exe):
+            return None, "isolated-child-process"
+        observed_exe_sha = sha256_file(proc_exe)
+        after = _show(["InvocationID", "MainPID"])
+        if not after or after.get("InvocationID") != inv_before or int(after.get("MainPID") or "0") != main_pid:
+            return None, "isolated-child-process"
+        if observed_exe_sha != expected_bin_sha256:
+            return None, "isolated-child-process"
+        parsed.pop("LoadState", None)
+        parsed["binary_sha256"] = observed_exe_sha
+        parsed["exe_sha256"] = observed_exe_sha
+        parsed["unit"] = unit
+        parsed["observed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        return parsed, "candidate-systemd-unit"
+    except Exception:
+        return None, "isolated-child-process"
+
+_systemd_hardening, _systemd_scope = _collect_candidate_systemd_hardening(BIN_SHA256)
+_qual_finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
 _receipt = {
-    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "timestamp": _qual_finished_at,
+    "started_at": QUAL_STARTED_AT,
+    "finished_at": _qual_finished_at,
     "mode": "isolated-staging-smoke" if ARGS.smoke else "strict-production",
+    "qualification_stage": "candidate-systemd-verified" if _systemd_scope == "candidate-systemd-unit" else "isolated-functional",
+    "systemd_sandbox_verified": _systemd_scope == "candidate-systemd-unit",
     "ephemeral_state_retained": _ephemeral_retained,
     "scratch_cleanup_ok": _scratch_cleanup_ok,
     "candidate_commit": BIN_COMMIT,
@@ -1293,8 +1455,11 @@ _receipt = {
     "sbom_generator_version": SBOM_META.get("generator_version") or "",
     "sbom_file": SBOM_META.get("file") or "",
     "sbom_format": SBOM_META.get("format") or "",
+    "systemd_hardening_scope": _systemd_scope,
+    "systemd_hardening": _systemd_hardening,
     "stage_dir": S,
     "pass_count": len(PASS),
+    "passed": PASS,
     "skip_count": len(SKIP),
     "fail_count": len(FAIL),
     "skipped": SKIP,

@@ -230,13 +230,15 @@ func TestQualifyMCPEventsReadOnlyCatalogAndSubscription(t *testing.T) {
 }
 
 func TestHostObservationsDistinguishSyntheticFromExternalPreset(t *testing.T) {
-	now := time.Now().UTC()
+	now := time.Now().UTC().Add(-3 * time.Second)
 	// Only synthetic probes observed -> real host registration remains UNKNOWN.
 	synthOnly := []authz.HostObservation{
 		{
 			RouteID: "r1", CanonicalURL: "https://relay.example/r/r1/mcp",
 			ClientID: "cli_probe", ClientKind: "synthetic-probe",
-			Stage: authz.StageEventsSubscriptionObserved, ResultCategory: "ok",
+			Stage: authz.StageEventsSubscriptionObserved, TransportStatus: "ok", ResultCategory: "ok",
+			MCPOpKind: "events/subscribe", RequestClassified: true, ResponseCorrelated: true,
+			ResponseCommitted: true, ProtocolValidated: true, ApplicationSucceeded: true, TerminalOutcome: "complete",
 			IsSynthetic: true, ObservedAt: now,
 		},
 	}
@@ -256,17 +258,21 @@ func TestHostObservationsDistinguishSyntheticFromExternalPreset(t *testing.T) {
 		{
 			RouteID: "r1", CanonicalURL: "https://relay.example/r/r1/mcp",
 			ClientID: "cli_real", ClientKind: "chatgpt-preset",
-			Stage: authz.StageClientRegistered, ResultCategory: "ok", ObservedAt: now,
+			Stage: authz.StageClientRegistered, TransportStatus: "ok", ResultCategory: "ok", ObservedAt: now,
 		},
 		{
 			RouteID: "r1", CanonicalURL: "https://relay.example/r/r1/mcp",
 			ClientID: "cli_real", ClientKind: "chatgpt-preset",
-			Stage: authz.StageClientAuthorized, ResultCategory: "ok", ObservedAt: now.Add(time.Second),
+			Stage: authz.StageClientAuthorized, TransportStatus: "ok", ResultCategory: "ok", ObservedAt: now.Add(time.Second),
 		},
 		{
-			RouteID: "r1", CanonicalURL: "https://relay.example/r/r1/mcp",
+			TenantID: "tenant", RouteID: "r1", CanonicalURL: "https://relay.example/r/r1/mcp",
 			ClientID: "cli_real", ClientKind: "chatgpt-preset",
-			Stage: authz.StageEventsDiscoveryObserved, ResultCategory: "ok", ObservedAt: now.Add(2 * time.Second),
+			Stage: authz.StageEventsDiscoveryObserved, TransportStatus: "ok", ResultCategory: "ok", ObservedAt: now.Add(2 * time.Second),
+			PublicationGeneration: 1, PublisherGeneration: 1, PublisherLeaseID: "lease-1", ExchangeID: "req-1",
+			CredentialKind: "oauth", AdmittedAt: now.Add(time.Second), RequestFingerprint: strings.Repeat("a", 64),
+			MCPOpKind: "events/list", RequestClassified: true, ResponseCorrelated: true,
+			ResponseCommitted: true, ProtocolValidated: true, ApplicationSucceeded: true, TerminalOutcome: "complete",
 		},
 	}
 	sumReal := authz.SummarizeHostObservations(true, true, realObs)

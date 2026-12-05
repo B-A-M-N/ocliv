@@ -3,7 +3,7 @@
 # Run with the agent attached and a protected lease ACTIVE. Each step prints
 # PASS/FAIL; the operator performs the bracketed manual action between steps.
 set -eu
-RELAY_IP="${RELAY_IP:-10.9.66.20}"
+RELAY_IP="${RELAY_IP:?set RELAY_IP to the isolated staging relay}"
 STAGING_CA="${STAGING_CA:-./ocliv-root.crt}"
 LEASE_HOST="${LEASE_HOST:-demo.t.ocliv.test}"
 FAIL=0

@@ -4,7 +4,7 @@ This project is a **real Skybridge MCP server + React MCP view source package**,
 
 ## Current state
 
-The Ocliv control adapter, publisher controller, approvals, and their tests run under Node **22+** (qualified on v22.22.3; `engines` requires `>=22`). The Skybridge server and React view target Skybridge 2.1.0. The signed management adapter matches the relay implementation (routes and JSON contracts below verified against `internal/relay` source plus 81 green unit tests). Read-only management calls through an authenticated ChatGPT/Auth0 connector were reported working on 2026-11-02, but no dated, redacted request/response evidence is on file in this checkout, so that integration is classified **UNVERIFIED** until re-demonstrated. Deployment and ChatGPT UI registration remain operator actions (see SPEC hard gates).
+The Ocliv control adapter, publisher controller, approvals, and their tests run under Node **22.23.2 or newer** (qualified on Node 24.22.1). The Skybridge server and React view target Skybridge 2.1.2. The signed management adapter matches the relay implementation (routes and JSON contracts below verified against `internal/relay` source plus the adapter test suite). Read-only management calls through an authenticated ChatGPT/Auth0 connector were reported working on 2026-11-02, but no dated, redacted request/response evidence is on file in this checkout, so that integration is classified **UNVERIFIED** until re-demonstrated. Deployment and ChatGPT UI registration remain operator actions (see SPEC hard gates).
 
 ## MCP tools
 
@@ -38,7 +38,7 @@ status only.
 
 ## Build and run on a hosted development environment
 
-Requires Node **22+**, npm, an actual Ocliv **management** API accessible from the deployment, and a compatible OAuth identity provider that issues JWT access tokens and publishes OAuth discovery + JWKS.
+Requires Node **22.23.2 or newer**, npm, an actual Ocliv **management** API accessible from the deployment, and a compatible OAuth identity provider that issues JWT access tokens and publishes OAuth discovery + JWKS.
 
 ```sh
 npm ci                         # when a lockfile has been generated in a networked environment
@@ -59,6 +59,12 @@ If Ocliv has no network-reachable management API yet, that is a hard integration
 
 ## Security tests
 
+Run `npm audit` and `npm audit --omit=dev` for the installed lockfile.
+The Alpic SDK still declares tar 7, so the lockfile uses tar 8.1.3 for
+that SDK alone. The minimatch 11.0.10 override covers plugin discovery and
+development file watching. The test suite exercises the SDK's local archive
+creation and representative glob matching with the installed overrides.
+
 `npm test` runs the adapter tests with an in-process fake **test HTTP transport** (not a fake production server). It covers invalid configuration, denial of unauthorized subjects/scopes, path injection, credential exclusion, publish/unpublish confirmation, redirects, true JSON-RPC MCP handshake, and refused probe auth. Tests never contact live services or change Ocliv state.
 
 ## Deployment and ChatGPT registration
@@ -68,7 +74,7 @@ Use Skybridge/Alpic to create a public HTTPS `/mcp` endpoint. Configure an OAuth
 ## Known issues / required matching work
 
 1. Ocliv's control-plane routes are matched (`src/core/ocliv-native.mjs` + tests); do **not** guess routes in production — extend only against the real relay.
-2. Dependency installation/build runs on Node 22+ (qualified on v22.22.3; full suite green).
+2. Dependency installation/build runs on Node 22.23.2 or newer (qualified on Node 24.22.1).
 3. Complete deployment with Alpic, then the end-to-end OAuth/host/MCP qualification gates in SPEC.
 4. Production write scopes additionally require the single-use, user-bound, expiring approval workflow (`request-approval` + operator-private code channel); text confirmation alone is **not** proof of human approval. Keep `OCLIV_WRITE_ENABLED=false` until that channel is provisioned.
 

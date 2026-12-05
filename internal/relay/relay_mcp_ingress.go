@@ -13,6 +13,7 @@
 package relay
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
@@ -20,10 +21,28 @@ import (
 	"strings"
 	"time"
 
+	"github.com/B-A-M-N/ocliv/internal/authz"
 	"github.com/B-A-M-N/ocliv/internal/lease"
 	"github.com/B-A-M-N/ocliv/internal/metrics"
 	"github.com/B-A-M-N/ocliv/internal/store"
 )
+
+type enrollmentCapContextKey struct{}
+
+func withEnrollmentCap(r *http.Request, cap string) *http.Request {
+	if cap == "" {
+		return r
+	}
+	return r.WithContext(context.WithValue(r.Context(), enrollmentCapContextKey{}, cap))
+}
+
+func enrollmentCapFromContext(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	v, _ := r.Context().Value(enrollmentCapContextKey{}).(string)
+	return v
+}
 
 // Access modes binding a lease to MCP ingress policy (P0-B). They are
 // stored in leases.access_mode alongside "protected"/"public" and are
@@ -99,7 +118,9 @@ const (
 const (
 	ingressProfileUpstreamOAuth    = "upstream-oauth"
 	ingressProfileAnonymousFixture = "fixture-anonymous"
-	ingressProfileManaged          = "managed-oauth"
+	// authz.PublicationProfileManagedOAuth: the canonical managed profile;
+	// relay and authz share one string (OCL-R30-004).
+	ingressProfileManaged = authz.PublicationProfileManagedOAuth
 )
 
 // parseIngressProfile maps the stored profile string to its typed policy.
@@ -322,6 +343,119 @@ func parseMCPRouteAppendedASMetadataPath(escapedPath string) (string, string, bo
 	return seg, mcpASWellKnownUpstreamPath, true
 }
 
+// parseMCPRouteEnrollmentPath matches /r/<route-id>/mcp/e/<cap> (with optional
+// trailing slash) for owner-authorized capability-bound onboarding.
+func parseMCPRouteEnrollmentPath(escapedPath string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(escapedPath, routePathPrefix)
+	if !ok {
+		return "", "", false
+	}
+	seg, after, ok := strings.Cut(rest, "/")
+	if !ok || !validRouteID(seg) {
+		return "", "", false
+	}
+	capPart, ok := strings.CutPrefix(after, "mcp/e/")
+	if !ok {
+		return "", "", false
+	}
+	capPart = strings.TrimSuffix(capPart, "/")
+	if !authz.ValidEnrollmentCap(capPart) {
+		return "", "", false
+	}
+	return seg, capPart, true
+}
+
+// parseMCPRouteEnrollmentPRMPath matches
+// /.well-known/oauth-protected-resource/r/<route-id>/mcp/e/<cap>.
+func parseMCPRouteEnrollmentPRMPath(escapedPath string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(escapedPath, mcpWellKnownPrefix)
+	if !ok {
+		return "", "", false
+	}
+	seg, after, ok := strings.Cut(rest, "/")
+	if !ok || !validRouteID(seg) {
+		return "", "", false
+	}
+	capPart, ok := strings.CutPrefix(after, "mcp/e/")
+	if !ok || !authz.ValidEnrollmentCap(capPart) {
+		return "", "", false
+	}
+	return seg, capPart, true
+}
+
+// parseMCPRouteEnrollmentASMetadataPath matches both RFC 8414 path-inserted
+// (/.well-known/oauth-authorization-server/r/<route-id>/oauth/e/<cap>) and
+// appended (/r/<route-id>/oauth/e/<cap>/.well-known/...) discovery shapes.
+func parseMCPRouteEnrollmentASMetadataPath(escapedPath string) (string, string, bool) {
+	if rest, ok := strings.CutPrefix(escapedPath, mcpASWellKnownPrefix); ok {
+		seg, after, ok := strings.Cut(rest, "/")
+		if !ok || !validRouteID(seg) {
+			return "", "", false
+		}
+		capPart, ok := strings.CutPrefix(after, "oauth/e/")
+		if !ok || !authz.ValidEnrollmentCap(capPart) {
+			return "", "", false
+		}
+		return seg, capPart, true
+	}
+	if rest, ok := strings.CutPrefix(escapedPath, routePathPrefix); ok {
+		seg, after, ok := strings.Cut(rest, "/")
+		if !ok || !validRouteID(seg) {
+			return "", "", false
+		}
+		tail, ok := strings.CutPrefix(after, "oauth/e/")
+		if !ok {
+			return "", "", false
+		}
+		capPart, wk, ok := strings.Cut(tail, "/")
+		if !ok || !authz.ValidEnrollmentCap(capPart) {
+			return "", "", false
+		}
+		if wk != ".well-known/oauth-authorization-server" && wk != ".well-known/openid-configuration" {
+			return "", "", false
+		}
+		return seg, capPart, true
+	}
+	return "", "", false
+}
+
+// parseMCPRouteEnrollmentOAuthPath matches connection-scoped OAuth protocol
+// endpoints under /r/<route-id>/oauth/e/<cap>/{register,authorize,token,revoke,jwks}
+// so discovery, issuance, refresh, revocation, and JWKS share one stable
+// ConnectionIdentity (OCL-ENR-001).
+func parseMCPRouteEnrollmentOAuthPath(escapedPath string) (string, string, string, bool) {
+	rest, ok := strings.CutPrefix(escapedPath, routePathPrefix)
+	if !ok {
+		return "", "", "", false
+	}
+	seg, after, ok := strings.Cut(rest, "/")
+	if !ok || !validRouteID(seg) {
+		return "", "", "", false
+	}
+	tail, ok := strings.CutPrefix(after, "oauth/e/")
+	if !ok {
+		return "", "", "", false
+	}
+	capPart, ep, ok := strings.Cut(tail, "/")
+	if !ok || !authz.ValidEnrollmentCap(capPart) {
+		return "", "", "", false
+	}
+	switch ep {
+	case "register":
+		return seg, capPart, "/oauth/register", true
+	case "authorize":
+		return seg, capPart, "/oauth/authorize", true
+	case "token":
+		return seg, capPart, "/oauth/token", true
+	case "revoke":
+		return seg, capPart, "/oauth/revoke", true
+	case "jwks":
+		return seg, capPart, "/oauth/jwks", true
+	default:
+		return "", "", "", false
+	}
+}
+
 // createMCPRoute binds a route ID to a live lease for the exact external
 // host (test helper; production uses the publication create-or-rebind
 // path in relay_mgmt_routes.go). It validates everything the resolver
@@ -477,17 +611,25 @@ func (s *Server) admitRoutedLease(t *routeTarget, state string, expiresAt sql.Nu
 // The caller must guarantee the request arrived on s.mcpHost.
 func (s *Server) admitPathRoute(r *http.Request) (*routeTarget, *Session, *http.Request, int) {
 	escaped := r.URL.EscapedPath()
-	routeID, forwardPath := "", ""
+	routeID, forwardPath, enrollCap := "", "", ""
 	if id, ok := parseMCPRoutePath(escaped); ok {
 		routeID, forwardPath = id, "/mcp"
+	} else if id, cap, ok := parseMCPRouteEnrollmentPath(escaped); ok {
+		routeID, forwardPath, enrollCap = id, "/mcp", cap
 	} else if id, ok := parseMCPRouteMetadataPath(escaped); ok {
 		routeID, forwardPath = id, mcpWellKnownUpstreamPath
+	} else if id, cap, ok := parseMCPRouteEnrollmentPRMPath(escaped); ok {
+		routeID, forwardPath, enrollCap = id, mcpWellKnownUpstreamPath, cap
 	} else if id, fwd, ok := parseMCPRouteOAuthPath(escaped); ok {
 		routeID, forwardPath = id, fwd
+	} else if id, cap, fwd, ok := parseMCPRouteEnrollmentOAuthPath(escaped); ok {
+		routeID, forwardPath, enrollCap = id, fwd, cap
 	} else if id, fwd, ok := parseMCPRouteASMetadataPath(escaped); ok {
 		routeID, forwardPath = id, fwd
 	} else if id, fwd, ok := parseMCPRouteAppendedASMetadataPath(escaped); ok {
 		routeID, forwardPath = id, fwd
+	} else if id, cap, ok := parseMCPRouteEnrollmentASMetadataPath(escaped); ok {
+		routeID, forwardPath, enrollCap = id, mcpASWellKnownUpstreamPath, cap
 	} else {
 		return nil, nil, nil, 0
 	}
@@ -514,6 +656,9 @@ func (s *Server) admitPathRoute(r *http.Request) (*routeTarget, *Session, *http.
 	r2u.Path = forwardPath
 	r2u.RawPath = ""
 	r2.URL = &r2u
+	if enrollCap != "" {
+		r2 = withEnrollmentCap(r2, enrollCap)
+	}
 	return t, sess, r2, 0
 }
 
@@ -523,7 +668,7 @@ func (s *Server) admitPathRoute(r *http.Request) (*routeTarget, *Session, *http.
 // profiles, missing leases, and failed lease admission all fail closed
 // with wildcard-identical semantics (404 unknown/expired, 503 inactive).
 func (s *Server) resolveMCPRouteID(routeID string) (*routeTarget, *Session, IngressProfile, int) {
-	var rowHost, rowTenant, rowOwnerKey, profileStr string
+	var rowHost, rowTenant, rowOwnerKey, profileStr, pubName string
 	// NULL-safe: revoked tombstones detached by lease reclaim carry a
 	// NULL active binding (P0-B); revocation is decided before the
 	// binding is dereferenced. verified_at NULL means the publication
@@ -531,9 +676,10 @@ func (s *Server) resolveMCPRouteID(routeID string) (*routeTarget, *Session, Ingr
 	var leaseID sql.NullString
 	var revoked, verified *string
 	var desiredEnabled int
+	var publicationGeneration int64
 	err := s.db.SQL().QueryRow(
-		`SELECT external_host, lease_id, profile, revoked_at, verified_at, tenant_id, owner_key_id, desired_enabled FROM mcp_publications WHERE route_id=?`,
-		routeID).Scan(&rowHost, &leaseID, &profileStr, &revoked, &verified, &rowTenant, &rowOwnerKey, &desiredEnabled)
+		`SELECT external_host, lease_id, profile, pub_name, revoked_at, verified_at, tenant_id, owner_key_id, desired_enabled, state_generation FROM mcp_publications WHERE route_id=?`,
+		routeID).Scan(&rowHost, &leaseID, &profileStr, &pubName, &revoked, &verified, &rowTenant, &rowOwnerKey, &desiredEnabled, &publicationGeneration)
 	if err != nil {
 		return s.denyMCPRoute("", "unknown route id", http.StatusNotFound)
 	}
@@ -581,7 +727,9 @@ func (s *Server) resolveMCPRouteID(routeID string) (*routeTarget, *Session, Ingr
 	t.ViaPathRoute = true
 	t.MCPVerified = verified != nil
 	t.RouteID = routeID
+	t.PublicationGeneration = publicationGeneration
 	t.TenantID = rowTenant
+	t.PubName = pubName
 	admitted, sess, code := s.admitRoutedLease(&t, state, expiresAt)
 	if code != 0 {
 		return nil, nil, IngressInvalid, code

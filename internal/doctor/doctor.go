@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"time"
@@ -196,6 +197,150 @@ func CheckAgent(in AgentInput) Result {
 	// Clock skew: reported, not verified against NTP (H05).
 	add(true, false, "clock", "system time "+time.Now().UTC().Format(time.RFC3339)+" (unverified locally)")
 	return res
+}
+
+// RequiredSystemdHardening defines the canonical systemd sandbox invariants
+// from packaging/systemd/ocliv-relay.service (SEC-001).
+var RequiredSystemdHardening = map[string]string{
+	"User":                    "ocliv",
+	"NoNewPrivileges":         "yes",
+	"ProtectSystem":           "strict",
+	"ProtectHome":             "yes",
+	"PrivateTmp":              "yes",
+	"PrivateDevices":          "yes",
+	"ProtectKernelTunables":   "yes",
+	"ProtectKernelModules":    "yes",
+	"ProtectControlGroups":    "yes",
+	"RestrictSUIDSGID":        "yes",
+	"CapabilityBoundingSet":   "",
+	"UMask":                   "0077",
+	"RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6",
+}
+
+// CheckSystemdUnitHardening compares effective systemd unit properties (as
+// returned by `systemctl show <unit>`) against the canonical Ocliv relay
+// sandbox invariants (SEC-001). Any missing or weaker property fails closed.
+func CheckSystemdUnitHardening(unit string, props map[string]string) Result {
+	res := Result{OK: true}
+	add := func(ok, verified bool, name, detail string) {
+		res.Findings = append(res.Findings, Finding{OK: ok, Verified: verified, Name: name, Detail: detail})
+		if verified && !ok {
+			res.OK = false
+		}
+	}
+	if len(props) == 0 {
+		add(false, true, "systemd hardening ("+unit+")", "no effective systemd properties available")
+		return res
+	}
+	orderedKeys := []string{
+		"User", "NoNewPrivileges", "ProtectSystem", "ProtectHome", "PrivateTmp",
+		"PrivateDevices", "ProtectKernelTunables", "ProtectKernelModules",
+		"ProtectControlGroups", "RestrictSUIDSGID", "CapabilityBoundingSet",
+		"UMask", "RestrictAddressFamilies",
+	}
+	for _, k := range orderedKeys {
+		want := RequiredSystemdHardening[k]
+		got, present := props[k]
+		if !present {
+			add(false, true, "systemd "+k, fmt.Sprintf("missing property (want %q)", want))
+			continue
+		}
+		gotNorm := strings.TrimSpace(got)
+		if k == "RestrictAddressFamilies" {
+			gotFams := strings.Fields(gotNorm)
+			wantFams := strings.Fields(want)
+			if len(gotFams) == 0 {
+				add(false, true, "systemd "+k, "unrestricted (want "+want+")")
+				continue
+			}
+			wantSet := map[string]bool{}
+			for _, f := range wantFams {
+				wantSet[f] = true
+			}
+			extra := false
+			for _, f := range gotFams {
+				if !wantSet[f] {
+					extra = true
+					break
+				}
+			}
+			if extra {
+				add(false, true, "systemd "+k, fmt.Sprintf("drift: got %q, want subset of %q", gotNorm, want))
+				continue
+			}
+			add(true, true, "systemd "+k, gotNorm)
+			continue
+		}
+		if !strings.EqualFold(gotNorm, want) {
+			add(false, true, "systemd "+k, fmt.Sprintf("drift: got %q, want %q", gotNorm, want))
+			continue
+		}
+		add(true, true, "systemd "+k, gotNorm)
+	}
+	return res
+}
+
+// ParseSystemdShowOutput parses `key=value` lines produced by `systemctl show`.
+func ParseSystemdShowOutput(raw string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+// InspectSystemdHardening queries the live effective systemd properties of unit
+// via `systemctl show` and evaluates them against RequiredSystemdHardening
+// (SEC-001 / OCL-RR-007). If systemd is unavailable or the unit is not loaded,
+// it reports an unverified finding rather than a false green check.
+func InspectSystemdHardening(unit string) Result {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return Result{
+			OK: true,
+			Findings: []Finding{{
+				OK: false, Verified: false,
+				Name:   "systemd hardening (" + unit + ")",
+				Detail: "unverified: systemctl not available on this host",
+			}},
+		}
+	}
+	propsArg := strings.Join([]string{
+		"LoadState", "User", "NoNewPrivileges", "ProtectSystem", "ProtectHome",
+		"PrivateTmp", "PrivateDevices", "ProtectKernelTunables", "ProtectKernelModules",
+		"ProtectControlGroups", "RestrictSUIDSGID", "CapabilityBoundingSet",
+		"UMask", "RestrictAddressFamilies",
+	}, ",")
+	out, err := exec.Command("systemctl", "show", unit, "--property="+propsArg).Output()
+	if err != nil {
+		return Result{
+			OK: true,
+			Findings: []Finding{{
+				OK: false, Verified: false,
+				Name:   "systemd hardening (" + unit + ")",
+				Detail: "unverified: systemctl show failed (" + shortErr(err) + ")",
+			}},
+		}
+	}
+	props := ParseSystemdShowOutput(string(out))
+	if props["LoadState"] != "loaded" {
+		return Result{
+			OK: true,
+			Findings: []Finding{{
+				OK: false, Verified: false,
+				Name:   "systemd hardening (" + unit + ")",
+				Detail: "unverified: unit " + unit + " is not loaded (LoadState=" + props["LoadState"] + ")",
+			}},
+		}
+	}
+	return CheckSystemdUnitHardening(unit, props)
 }
 
 // wantStatus renders the recorded expected status: 0 means the tunnel

@@ -162,6 +162,10 @@ func (s *Server) RunAuthzMaintenance(ctx context.Context) {
 				s.db.Audit("system", "", "", "authz-prune", "error",
 					"reclaiming abandoned registrations failed: "+errShort(err))
 			}
+			if _, err := s.authz.Store().PruneExpiredEnrollmentState(now); err != nil {
+				s.db.Audit("system", "", "", "authz-prune", "error",
+					"pruning expired enrollment candidates failed: "+errShort(err))
+			}
 			if _, _, err := s.db.PrunePairingRequests(now, 24*time.Hour); err != nil {
 				s.log.Error("authz maintenance: pruning pairing requests failed", "err", errShort(err))
 				s.db.Audit("system", "", "", "authz-prune", "error",
@@ -185,13 +189,28 @@ func (s *Server) serveManagedAuthz(w http.ResponseWriter, r *http.Request, t *ro
 	}
 	routeURL := routeURLFor(s.mcpHost, s.mcpPort, routeID)
 	issuerURL := issuerURLFor(s.mcpHost, s.mcpPort, routeID)
+	enrollCap := enrollmentCapFromContext(r)
+	if enrollCap != "" {
+		connID := authz.ResolveConnectionIdentity(nil, routeURL, issuerURL, enrollCap)
+		routeURL = connID.ResourceURL
+		issuerURL = connID.IssuerURL
+	}
 	srv, err := s.authz.serverFor(t.TenantID, t.RouteID, routeURL, issuerURL)
 	if err != nil {
 		s.db.Audit("visitor", t.TenantID, t.LeaseID, "mcp_path", "denied", "authz issuer unavailable")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	srv.EnrollmentCap = enrollCap
 	srv.AutoApproveRedirectHosts = s.autoApproveRedirectHosts
+	srv.OnTokenRevoked = func(tenant, routeID, jti string) {
+		s.applyCommittedAuthorityInvalidation(AuthorityMutationResult{
+			Kind:     AuthorityMutationTokenRevoke,
+			TenantID: tenant,
+			RouteID:  routeID,
+			TokenID:  jti,
+		})
+	}
 	// Public endpoints are UNAUTHENTICATED by protocol (DCR, authorize,
 	// consent, token, revoke), so each one is rate limited per tenant +
 	// endpoint KIND + ROUTE and per source IP. The route is part of the key: a flood
@@ -203,11 +222,53 @@ func (s *Server) serveManagedAuthz(w http.ResponseWriter, r *http.Request, t *ro
 	if kind, ok := managedAuthzKind(r.URL.EscapedPath()); ok {
 		globalKey := "authz:" + kind + ":" + t.TenantID + ":" + t.RouteID
 		ipKey := "authz-ip:" + kind + ":" + clientIP(r)
-		if !s.throttle.Allow(globalKey) || !s.preAuth.Allow(ipKey) {
+		allowed := false
+		if kind == "consent/status" && s.consentPoll != nil {
+			// Read-only browser consent status polling runs every ~2s (30/min)
+			// during operator approval; enforce a dedicated 60/min read-poll
+			// bound so normal polling never trips 429 while floods remain capped.
+			allowed = s.consentPoll.Allow(globalKey) && s.consentPoll.Allow(ipKey)
+		} else {
+			allowed = s.throttle.Allow(globalKey) && s.preAuth.Allow(ipKey)
+		}
+		if !allowed {
 			s.db.Audit("visitor", t.TenantID, t.LeaseID, "mcp_path", "denied", "authz rate limited: "+kind)
 			http.Error(w, "rate limited", http.StatusTooManyRequests)
 			return
 		}
+	}
+	if enrollCap != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		switch {
+		case r.URL.EscapedPath() == mcpWellKnownUpstreamPath:
+			body, st := srv.EnrollmentProtectedResourceMetadata(enrollCap)
+			if st != http.StatusOK {
+				http.Error(w, http.StatusText(st), st)
+				return
+			}
+			writeManagedJSON(w, body)
+		case r.URL.EscapedPath() == mcpASWellKnownUpstreamPath:
+			body, st := srv.EnrollmentAuthorizationServerMetadata(enrollCap)
+			if st != http.StatusOK {
+				http.Error(w, http.StatusText(st), st)
+				return
+			}
+			writeManagedJSON(w, body)
+		case strings.HasSuffix(r.URL.EscapedPath(), "/oauth/jwks"):
+			srv.ServeJWKS(w, r)
+		case strings.HasSuffix(r.URL.EscapedPath(), "/oauth/register"):
+			srv.ServeEnrollmentRegister(w, r, enrollCap)
+		case strings.HasSuffix(r.URL.EscapedPath(), "/oauth/authorize"):
+			srv.ServeEnrollmentAuthorize(w, r, enrollCap)
+		case strings.HasSuffix(r.URL.EscapedPath(), "/oauth/token"):
+			srv.ServeToken(w, r)
+		case strings.HasSuffix(r.URL.EscapedPath(), "/oauth/revoke"):
+			srv.ServeRevoke(w, r)
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+		return
 	}
 	switch {
 	case r.URL.EscapedPath() == mcpWellKnownUpstreamPath:
@@ -237,23 +298,150 @@ func (s *Server) serveManagedAuthz(w http.ResponseWriter, r *http.Request, t *ro
 	}
 }
 
+// ManagedPrincipal is the verified identity and effective authority extracted
+// from an admitted managed request (OAuth bearer or agent API key).
+type ManagedPrincipal struct {
+	Subject   string
+	RouteID   string
+	TokenID   string
+	ExpiresAt time.Time
+	Scopes    []string
+	// CredentialKind + CredentialID support agent API key streams
+	// (OCL-AGENT-005): the stream registry records them so credential
+	// revocation terminates exactly those streams.
+	CredentialKind authz.CredentialKind
+	CredentialID   string
+}
+
+// mapManagedOAuthScopesToIngress maps verified OAuth token scopes onto the
+// local Ocliv management ingress scope vocabulary.
+// Generic MCP tool scope (mcp:tools) NEVER automatically grants ocliv:write.
+func mapManagedOAuthScopesToIngress(oauthScopes []string) []string {
+	var hasRead, hasWrite bool
+	for _, sc := range oauthScopes {
+		switch strings.TrimSpace(sc) {
+		case "ocliv:write":
+			hasWrite = true
+			hasRead = true
+		case "ocliv:read":
+			hasRead = true
+		case "mcp:tools":
+			hasRead = true
+		}
+	}
+	if hasWrite {
+		return []string{"ocliv:read", "ocliv:write"}
+	}
+	if hasRead {
+		return []string{"ocliv:read"}
+	}
+	return []string{"ocliv:read"}
+}
+
 // authorizeManaged checks the presented bearer for a managed route's tool
-// path. It returns the client subject on success.
-func (s *Server) authorizeManaged(r *http.Request, tenant, routeID string) (string, error) {
+// path. It dispatches through the unified principal abstraction
+// (OCL-AGENT-004): agent API keys verify against agent credentials, OAuth
+// JWTs through the existing claims path. It returns the verified principal
+// (subject, route, credential ID, expiry, and scopes) on success.
+func (s *Server) authorizeManaged(r *http.Request, tenant, routeID string) (*ManagedPrincipal, error) {
 	if s.authz == nil {
-		return "", fmt.Errorf("relay: no authz manager")
+		return nil, fmt.Errorf("relay: no authz manager")
 	}
 	routeURL := routeURLFor(s.mcpHost, s.mcpPort, routeID)
 	issuerURL := issuerURLFor(s.mcpHost, s.mcpPort, routeID)
+	if enrollCap := enrollmentCapFromContext(r); enrollCap != "" {
+		connID := authz.ResolveConnectionIdentity(nil, routeURL, issuerURL, enrollCap)
+		routeURL = connID.ResourceURL
+		issuerURL = connID.IssuerURL
+	}
 	authorizer, err := s.authz.authorizer()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	claims, err := authorizer.AuthorizeClaims(r, routeURL, issuerURL, tenant, routeID)
+	principal, err := authorizer.AuthorizePrincipal(r, authz.ResourceIdentity{
+		TenantID:    tenant,
+		RouteID:     routeID,
+		ResourceURL: routeURL,
+		IssuerURL:   issuerURL,
+	})
 	if err != nil {
-		return "", err
+		// OCL-AGENT-010: record agent admission denials (credential ID
+		// unknown at this point; never the raw key, digest, or header).
+		if bearer, berr := authz.BearerFromRequest(r); berr == nil && authz.IsAgentKeyFormat(bearer) {
+			s.db.Audit("visitor", tenant, routeID, "agent_admission", "denied", "agent credential rejected")
+		}
+		return nil, err
 	}
-	return claims.Subject, nil
+	// Agent credentials are rejected on private OAuth enrollment aliases:
+	// their destination is the canonical service URL (OCL-AGENT-004).
+	if principal.Kind == authz.CredentialAgent && enrollmentCapFromContext(r) != "" {
+		s.db.Audit("visitor", tenant, routeID, "agent_admission", "denied", "agent credential on enrollment alias")
+		return nil, fmt.Errorf("relay: agent credentials are not valid on enrollment aliases")
+	}
+	if principal.Kind == authz.CredentialAgent {
+		// OCL-AGENT-010: bounded last-used telemetry — at most one write
+		// per credential per interval so agent authentication never
+		// introduces per-request SQLite write contention.
+		s.touchAgentCredentialLastUsedThrottled(principal.CredentialID)
+	}
+	return &ManagedPrincipal{
+		Subject:        principal.Subject,
+		RouteID:        routeID,
+		TokenID:        principal.CredentialID,
+		ExpiresAt:      principal.ExpiresAt,
+		Scopes:         principal.Scopes,
+		CredentialKind: principal.Kind,
+		CredentialID:   principal.CredentialID,
+	}, nil
+}
+
+// agentLastUsedWriteInterval bounds how often one agent credential's
+// last_used_at is persisted (OCL-AGENT-010): at most one SQLite write per
+// credential per interval, so high-frequency agent traffic never creates
+// per-request write contention.
+const agentLastUsedWriteInterval = 5 * time.Minute
+
+// agentLastUsedSweepInterval bounds growth of the in-memory throttle map:
+// entries not touched within this window are dropped (revoked/expired
+// credentials stop generating touches, so their entries would otherwise
+// live forever).
+const agentLastUsedSweepInterval = time.Hour
+
+// touchAgentCredentialLastUsedThrottled persists last-used time for one
+// agent credential at most once per interval. The in-memory map is a
+// best-effort throttle; a cold process rewrites once, which is harmless.
+func (s *Server) touchAgentCredentialLastUsedThrottled(credentialID string) {
+	if s == nil || credentialID == "" || s.authz == nil {
+		return
+	}
+	now := time.Now().UTC()
+	s.agentLastUsedMu.Lock()
+	last, ok := s.agentLastUsedTouch[credentialID]
+	if ok && now.Sub(last) < agentLastUsedWriteInterval {
+		s.agentLastUsedMu.Unlock()
+		return
+	}
+	// Bound memory: sweep stale entries while the map is already under lock
+	// and growing (only on a would-be write, so the steady-state hot path
+	// pays nothing).
+	if !ok && len(s.agentLastUsedTouch) > 0 {
+		for id, ts := range s.agentLastUsedTouch {
+			if now.Sub(ts) > agentLastUsedSweepInterval {
+				delete(s.agentLastUsedTouch, id)
+			}
+		}
+	}
+	s.agentLastUsedTouch[credentialID] = now
+	s.agentLastUsedMu.Unlock()
+	// Record the touch only if the write succeeds, so a transient SQLite
+	// failure retries within the interval instead of suppressing telemetry
+	// for a full window.
+	if err := s.authz.Store().TouchAgentCredentialLastUsed(credentialID, now); err == nil {
+		return
+	}
+	s.agentLastUsedMu.Lock()
+	delete(s.agentLastUsedTouch, credentialID)
+	s.agentLastUsedMu.Unlock()
 }
 
 func writeManagedJSON(w http.ResponseWriter, body any) {

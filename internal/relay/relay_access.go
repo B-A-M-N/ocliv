@@ -117,6 +117,17 @@ func (s *Server) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cross-origin redeem rejected", http.StatusForbidden)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	q := r.URL.Query()
+	if _, hasCode := q["code"]; hasCode {
+		http.Error(w, "credentials must be sent in the POST body", http.StatusBadRequest)
+		return
+	}
+	if _, hasTok := q["token"]; hasTok {
+		http.Error(w, "credentials must be sent in the POST body", http.StatusBadRequest)
+		return
+	}
 	var presented string
 	ct := r.Header.Get("Content-Type")
 	if strings.Contains(ct, "application/json") {
@@ -127,23 +138,27 @@ func (s *Server) handleRedeem(w http.ResponseWriter, r *http.Request) {
 		}
 		presented = strings.TrimSpace(req.Token)
 	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		presented = strings.TrimSpace(r.FormValue("code"))
+		codes := r.PostForm["code"]
+		if len(codes) > 1 {
+			http.Error(w, "duplicate code parameter", http.StatusBadRequest)
+			return
+		}
+		if len(codes) == 1 {
+			presented = strings.TrimSpace(codes[0])
+		}
 	}
 	if presented == "" {
 		http.Error(w, "missing token", http.StatusBadRequest)
 		return
 	}
-	leaseID, tokenGen, ok := s.consumeShareToken(r.Host, presented)
-	if !ok {
-		metrics.Global.VisitorAuthFails.Add(1)
-		s.db.Audit("visitor", "", "", "redeem", "denied", "bad token")
-		http.Error(w, "invalid or expired share link", http.StatusUnauthorized)
-		return
-	}
+	// Prepare session credential and verifier BEFORE beginning the authority
+	// transaction (OCL-REL-004), so an RNG failure cannot consume a one-time
+	// share token without producing a session.
 	sessID, err := access.MintSessionID()
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -159,15 +174,15 @@ func (s *Server) handleRedeem(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	verifier := s.visitors.verifier(sessID)
-	_, err = s.db.SQL().Exec(
-		`INSERT INTO visitor_sessions(id, lease_id, token_generation, session_verifier, created_at, idle_expires_at, absolute_expires_at)
-		 VALUES(?,?,?,?,?,?,?)`,
-		rowID, leaseID, tokenGen, verifier,
-		now.Format(time.RFC3339Nano),
-		now.Add(access.CookieIdleTTL).Format(time.RFC3339Nano),
-		now.Add(access.CookieAbsTTL).Format(time.RFC3339Nano))
-	if err != nil {
+	leaseID, ok, internalErr := s.redeemShareTokenAtomic(r.Host, presented, rowID, verifier, now)
+	if internalErr != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		metrics.Global.VisitorAuthFails.Add(1)
+		s.db.Audit("visitor", "", "", "redeem", "denied", "bad token")
+		http.Error(w, "invalid or expired share link", http.StatusUnauthorized)
 		return
 	}
 	s.db.Audit("visitor", "", leaseID, "redeem", "ok", "session issued")
@@ -179,48 +194,80 @@ func (s *Server) handleRedeem(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// consumeShareToken atomically redeems a share token for the exact lease
-// bound to the request Host (one-use tokens cannot be redeemed twice, C07).
-func (s *Server) consumeShareToken(hostport, presented string) (leaseID string, tokenGen int64, ok bool) {
+// redeemShareTokenAtomic atomically resolves the active lease, validates and
+// consumes the share token, and inserts the visitor session inside ONE database
+// transaction (OCL-REL-004). If session insertion fails, the share token's use
+// count is rolled back and remains usable.
+func (s *Server) redeemShareTokenAtomic(hostport, presented, rowID, sessionVerifier string, now time.Time) (leaseID string, ok bool, internalErr error) {
 	label, good := lease.SplitHost(hostport, s.namespace)
 	if !good {
-		return "", 0, false
-	}
-	var leaseRowID string
-	var tg int64
-	err := s.db.SQL().QueryRow(
-		`SELECT id, token_generation FROM leases WHERE hostname=? AND status=?`,
-		label+"."+s.namespace, lease.StateActive).Scan(&leaseRowID, &tg)
-	if err != nil {
-		return "", 0, false
+		return "", false, nil
 	}
 	ph := sha256.Sum256([]byte(presented))
 	sum := hex.EncodeToString(ph[:])
-	now := time.Now().UTC()
-	var tokID, verifier string
-	var exp sql.NullString
-	var maxUses, uses int
-	err = withTx(s.db.SQL(), func(tx *sql.Tx) error {
+	var denied bool
+	var leaseRowID string
+	err := withTx(s.db.SQL(), func(tx *sql.Tx) error {
+		var tg int64
+		var leaseExp sql.NullString
+		if err := tx.QueryRow(
+			`SELECT id, token_generation, expires_at FROM leases WHERE hostname=? AND status=?`,
+			label+"."+s.namespace, lease.StateActive).Scan(&leaseRowID, &tg, &leaseExp); err != nil {
+			if err == sql.ErrNoRows {
+				denied = true
+				return err
+			}
+			return err
+		}
+		if leaseExp.Valid && leaseExp.String != "" {
+			if lt, err := time.Parse(time.RFC3339Nano, leaseExp.String); err != nil || now.After(lt) {
+				denied = true
+				return fmt.Errorf("lease expired")
+			}
+		}
+		var tokID, verifier string
+		var exp sql.NullString
+		var maxUses, uses int
 		row := tx.QueryRow(`SELECT id, verifier, expires_at, max_uses, uses FROM access_tokens
 			WHERE lease_id=? AND verifier=? AND revoked_at IS NULL`, leaseRowID, sum)
 		if err := row.Scan(&tokID, &verifier, &exp, &maxUses, &uses); err != nil {
+			if err == sql.ErrNoRows {
+				denied = true
+				return err
+			}
 			return err
 		}
 		if exp.Valid {
 			if et, err := time.Parse(time.RFC3339Nano, exp.String); err != nil || now.After(et) {
+				denied = true
 				return fmt.Errorf("expired")
 			}
 		}
 		if maxUses > 0 && uses >= maxUses {
+			denied = true
 			return fmt.Errorf("consumed")
 		}
-		_, err := tx.Exec(`UPDATE access_tokens SET uses=uses+1 WHERE id=?`, tokID)
-		return err
+		if _, err := tx.Exec(`UPDATE access_tokens SET uses=uses+1 WHERE id=?`, tokID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO visitor_sessions(id, lease_id, token_generation, session_verifier, created_at, idle_expires_at, absolute_expires_at)
+			 VALUES(?,?,?,?,?,?,?)`,
+			rowID, leaseRowID, tg, sessionVerifier,
+			now.Format(time.RFC3339Nano),
+			now.Add(access.CookieIdleTTL).Format(time.RFC3339Nano),
+			now.Add(access.CookieAbsTTL).Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		return nil
 	})
 	if err != nil {
-		return "", 0, false
+		if denied {
+			return "", false, nil
+		}
+		return "", false, err
 	}
-	return leaseRowID, tg, true
+	return leaseRowID, true, nil
 }
 
 // tokenRow holds the durable fields of a minted visitor token. The raw

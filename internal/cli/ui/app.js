@@ -1,5 +1,5 @@
 const CSRF = document.querySelector('meta[name="ocliv-csrf"]')?.content || '';
-let state = { status: null, services: [], policy: null, requests: [] };
+let state = { status: null, services: [], onboarding: null, policy: null, requests: [], pendingCount: 0 };
 
 const PERM_DEFS = [
   ['inspect', 'Inspect service status'],
@@ -57,9 +57,14 @@ document.getElementById('btnLogout')?.addEventListener('click', async () => {
 
 async function refreshAll() {
   try {
-    const [st, svcs] = await Promise.all([api('/api/status'), api('/api/services')]);
+    const [st, svcs, onb] = await Promise.all([
+      api('/api/status'),
+      api('/api/services'),
+      api('/api/onboarding/status').catch(() => null),
+    ]);
     state.status = st;
     state.services = svcs.services || [];
+    state.onboarding = onb;
     renderHeader();
     renderServices();
     renderSetup();
@@ -77,6 +82,38 @@ function renderHeader() {
   document.getElementById('deviceInfo').textContent = `${state.status?.relay_url || ''} · ${state.status?.key_id || 'not enrolled'}`;
 }
 
+function describeServiceOperation(s) {
+  if (s.desired_state === 'disabled') {
+    return { cls: '', label: 'Disabled', detail: '' };
+  }
+  const phase = s.operation_phase || '';
+  const disp = s.recovery_disposition || '';
+  const serving = s.observed_state === 'SERVING';
+  const verified = serving && s.health === 'READY' && s.current_runtime_verified === true && s.configuration_applied === true;
+  if (verified) {
+    return { cls: 'ok', label: 'Verified', detail: `Config gen ${s.observed_generation || s.desired_generation || 1} verified` };
+  }
+  if (phase === 'APPLYING') {
+    return { cls: 'warn', label: s.operation_kind === 'start' ? 'Starting' : 'Updating', detail: s.last_error_detail || 'Applying configuration…' };
+  }
+  if (phase === 'AWAITING_PROOF' || (serving && s.pending_verification && s.configuration_applied === false)) {
+    return { cls: 'warn', label: 'Serving · config pending', detail: `Awaiting runtime proof for gen ${s.desired_generation || '?'}` };
+  }
+  if (phase === 'RECOVERY_NEEDED') {
+    if (serving && (disp === 'INSPECT_ONLY' || s.last_error_code === 'PROOF_DEADLINE_EXPIRED' || s.last_error_code === 'CURRENT_RUNTIME_UNVERIFIED')) {
+      return { cls: 'warn', label: 'Serving · unverified', detail: s.last_error_detail || 'Transport serving; runtime verification pending' };
+    }
+    return { cls: 'warn', label: 'Recovering', detail: s.last_error_detail || s.last_error_code || 'Recovery needed' };
+  }
+  if (serving && s.current_runtime_verified === false) {
+    return { cls: 'warn', label: 'Serving · unverified', detail: `Transport serving; current runtime gen ${s.desired_generation || 1} unverified` };
+  }
+  if (s.observed_state === 'FAULTED' || s.observed_state === 'REVOKED') {
+    return { cls: 'warn', label: s.observed_state, detail: s.last_failure || s.last_error_detail || '' };
+  }
+  return { cls: 'warn', label: s.observed_state || 'Checking', detail: s.last_failure || '' };
+}
+
 function renderServices() {
   const grid = document.getElementById('servicesGrid');
   grid.innerHTML = '';
@@ -87,15 +124,14 @@ function renderServices() {
   for (const s of state.services) {
     const card = document.createElement('div');
     card.className = 'card';
-    const online = s.observed_state === 'SERVING' && s.health === 'READY';
-    const badgeClass = online ? 'ok' : (s.desired_state === 'disabled' ? '' : 'warn');
-    const badgeText = online ? 'Online' : (s.desired_state === 'disabled' ? 'Disabled' : (s.observed_state || 'Checking'));
+    const opState = describeServiceOperation(s);
     card.innerHTML = `
       <div class="row">
         <h3>${esc(s.name)}</h3>
-        <span class="pill ${badgeClass}">${esc(badgeText)}</span>
+        <span class="pill ${opState.cls}">${esc(opState.label)}</span>
       </div>
       <div class="muted">${esc(s.type?.toUpperCase() || 'MCP')} · ${esc(s.authentication || 'ocliv-managed')}</div>
+      ${opState.detail ? `<div class="muted" style="margin-top:4px">${esc(opState.detail)}</div>` : ''}
       <div class="url">${esc(s.public_url || 'URL not yet bound')}</div>
       <div class="actions">
         ${s.public_url ? '<button class="btn" data-act="copy">Copy URL</button>' : ''}
@@ -129,7 +165,13 @@ async function runSvcAction(name, action) {
   try {
     toast(`${action} ${name}…`);
     const res = await api(`/api/services/${encodeURIComponent(name)}/${action}`, { method: 'POST', body: '{}' });
-    toast(res.confirmed ? `✓ ${action} ${name} confirmed` : `⚠ ${action} ${name}: ${res.status || res.detail || 'unconfirmed'}`);
+    if (res.confirmed) {
+      toast(`✓ ${action} ${name} verified`);
+    } else if (res.pending_verification && res.current_runtime_verified === false) {
+      toast(`⏳ ${action} ${name}: serving transport (config generation ${res.desired_generation || '?'} pending runtime verification)`);
+    } else {
+      toast(`⚠ ${action} ${name}: ${res.status || res.detail || 'unconfirmed'}`);
+    }
     await refreshAll();
   } catch (e) { toast('Error: ' + e.message); }
 }
@@ -148,18 +190,51 @@ function populateAccessSelect() {
 
 document.getElementById('accessServiceSelect').addEventListener('change', loadAccessForSelected);
 
-async function loadAccessForSelected() {
+let accessLoadSeq = 0;
+
+async function loadAccessForSelected(opts = {}) {
   const name = document.getElementById('accessServiceSelect').value;
   if (!name) return;
+  if (!opts.keepGeminiBox) {
+    const gBox = document.getElementById('geminiResultBox');
+    if (gBox && gBox.dataset.service && gBox.dataset.service !== name) {
+      gBox.style.display = 'none';
+      gBox.textContent = '';
+      delete gBox.dataset.service;
+    }
+  }
+  const reqSeq = ++accessLoadSeq;
   const svc = state.services.find(s => s.name === name);
   document.getElementById('connectUrlBox').textContent = svc?.public_url || 'No public URL bound';
+  const urlBox = document.getElementById('privateConnUrlBox');
+  if (urlBox && urlBox.dataset.service !== name) {
+    urlBox.style.display = 'none';
+    urlBox.innerHTML = '';
+  }
+  // One-time agent API key must never linger in the DOM after switching
+  // services (OCL-AGENT-008): drop it the same way the private URL box is
+  // cleared.
+  const agentSecretBox = document.getElementById('agentCredSecretBox');
+  if (agentSecretBox && agentSecretBox.dataset.service && agentSecretBox.dataset.service !== name) {
+    agentSecretBox.style.display = 'none';
+    agentSecretBox.innerHTML = '';
+    delete agentSecretBox.dataset.service;
+  }
   try {
-    const [pend, clis] = await Promise.all([
+    const [pend, clis, conns, agentCreds] = await Promise.all([
       api(`/api/services/${encodeURIComponent(name)}/pending`),
       api(`/api/services/${encodeURIComponent(name)}/clients`),
+      api(`/api/services/${encodeURIComponent(name)}/connections`).catch(() => ({ connections: [] })),
+      api(`/api/services/${encodeURIComponent(name)}/agent-credentials`).catch(() => ({ agent_credentials: [] })),
     ]);
+    // Stale-response guard when switching services (OCL-RR-UX-005).
+    if (reqSeq !== accessLoadSeq) return;
+    renderPrivateConnections(name, conns.connections || []);
+    renderAgentCredentials(name, agentCreds.agent_credentials || [], agentCreds.effective_status);
     const pWrap = document.getElementById('pendingList');
     const txs = pend.pending_transactions || [];
+    state.pendingCount = txs.length;
+    renderSetup();
     if (!txs.length) {
       pWrap.innerHTML = '<div class="muted">No pending login requests. Start OAuth from ChatGPT or your MCP client to review and approve requests here.</div>';
     } else {
@@ -181,8 +256,8 @@ async function loadAccessForSelected() {
             <button class="btn danger" data-d="deny">Deny</button>
             <button class="btn primary" data-d="approve">Approve connection</button>
           </div>`;
-        d.querySelector('[data-d="approve"]').addEventListener('click', () => decideTx(name, tx.challenge, 'approve'));
-        d.querySelector('[data-d="deny"]').addEventListener('click', () => decideTx(name, tx.challenge, 'deny'));
+        d.querySelector('[data-d="approve"]').addEventListener('click', (ev) => decideTx(name, tx.challenge, 'approve', d));
+        d.querySelector('[data-d="deny"]').addEventListener('click', (ev) => decideTx(name, tx.challenge, 'deny', d));
         pWrap.appendChild(d);
       }
     }
@@ -206,16 +281,345 @@ async function loadAccessForSelected() {
         tbody.appendChild(tr);
       }
     }
-  } catch (e) { toast('Access load error: ' + e.message); }
+  } catch (e) {
+    const pWrap = document.getElementById('pendingList');
+    if (pWrap) pWrap.innerHTML = `<div class="err">Could not load pending authorization requests: ${esc(e.message)}</div>`;
+    toast('Access load error: ' + e.message);
+  }
 }
 
-async function decideTx(name, challenge, decision) {
-  try {
-    await api(`/api/services/${encodeURIComponent(name)}/decide-tx`, { method: 'POST', body: JSON.stringify({ challenge, decision }) });
-    toast(`Transaction ${decision}d`);
-    loadAccessForSelected();
-  } catch (e) { toast('Error: ' + e.message); }
+const inFlightConnActions = new Set();
+
+function showGeneratedPrivateConnURL(serviceName, res) {
+  const box = document.getElementById('privateConnUrlBox');
+  if (!box || !res || !res.enrollment_url) return;
+  box.dataset.service = serviceName;
+  box.style.display = 'block';
+  box.innerHTML = `
+    <div><strong>Private Connection URL ready</strong> (${esc(res.enrollment_id || '')})</div>
+    <div class="muted" style="margin-top:4px">Paste this single URL into ChatGPT or your MCP client (leave OAuth Client ID &amp; Secret blank). Single-use; expires ${esc(res.expires_at || '')}.</div>
+    <div style="margin-top:8px;word-break:break-all"><code id="privateConnUrlValue">${esc(res.enrollment_url)}</code></div>
+    <div class="actions" style="margin-top:8px">
+      <button class="btn primary" id="btnCopyPrivateConnUrl">Copy Connection URL</button>
+    </div>`;
+  box.querySelector('#btnCopyPrivateConnUrl')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(res.enrollment_url);
+      toast('Copied private connection URL');
+    } catch (_) {
+      toast('Select and copy the URL above');
+    }
+  });
 }
+
+function renderPrivateConnections(serviceName, list) {
+  const wrap = document.getElementById('privateConnectionsWrap');
+  if (!wrap) return;
+  if (!list.length) {
+    wrap.innerHTML = '<div class="muted">No private connections yet. Click "Generate Connection URL" above to connect ChatGPT or another MCP client.</div>';
+    return;
+  }
+  wrap.innerHTML = '<table><thead><tr><th>Connection</th><th>Status</th><th>Scopes</th><th></th></tr></thead><tbody></tbody></table>';
+  const tbody = wrap.querySelector('tbody');
+  for (const c of list) {
+    const tr = document.createElement('tr');
+    const canReauth = c.can_reauthorize === true;
+    const canRevoke = c.can_revoke === true;
+    tr.innerHTML = `
+      <td><strong>${esc(c.label || 'Private MCP')}</strong><div class="muted">${esc(c.connection_id)}${c.client_id ? ' · ' + esc(c.client_id) : ''}</div></td>
+      <td>${esc(c.authorization_state || c.lifecycle_state || c.enrollment_state)}${c.activity_state ? ' · ' + esc(c.activity_state) : ''}</td>
+      <td class="muted">${esc((c.allowed_scopes || []).join(' '))}</td>
+      <td class="actions">
+        ${canReauth ? '<button class="btn" data-act="reauth">Reauthorize</button>' : ''}
+        ${canRevoke ? '<button class="btn danger" data-act="revoke">Revoke</button>' : ''}
+        ${!canReauth && !canRevoke ? '<button class="btn" data-act="create">Create new</button>' : ''}
+      </td>`;
+    tr.querySelector('[data-act="create"]')?.addEventListener('click', () => {
+      document.getElementById('privateConnLabel')?.focus();
+    });
+    tr.querySelector('[data-act="reauth"]')?.addEventListener('click', async (ev) => {
+      if (c.authorization_state === 'Authorized' && !confirm('Reauthorizing invalidates the previous connection. Continue?')) return;
+      const k = 'reauth:' + c.connection_id;
+      if (inFlightConnActions.has(k)) return;
+      inFlightConnActions.add(k);
+      ev.target.disabled = true;
+      try {
+        const res = await api(`/api/services/${encodeURIComponent(serviceName)}/connections/reauthorize`, {
+          method: 'POST',
+          body: JSON.stringify({ connection_id: c.connection_id }),
+        });
+        showGeneratedPrivateConnURL(serviceName, res);
+        toast('Generated replacement connection URL');
+        loadAccessForSelected();
+      } catch (e) {
+        toast('Reauthorize failed: ' + e.message);
+      } finally {
+        inFlightConnActions.delete(k);
+        ev.target.disabled = false;
+      }
+    });
+    tr.querySelector('[data-act="revoke"]')?.addEventListener('click', async (ev) => {
+      const k = 'revoke:' + c.connection_id;
+      if (inFlightConnActions.has(k)) return;
+      inFlightConnActions.add(k);
+      ev.target.disabled = true;
+      try {
+        await api(`/api/services/${encodeURIComponent(serviceName)}/connections/revoke`, {
+          method: 'POST',
+          body: JSON.stringify({ connection_id: c.connection_id }),
+        });
+        toast('Revoked connection ' + c.connection_id);
+        loadAccessForSelected();
+      } catch (e) {
+        toast('Revoke failed: ' + e.message);
+      } finally {
+        inFlightConnActions.delete(k);
+        ev.target.disabled = false;
+      }
+    });
+    tbody.appendChild(tr);
+  }
+}
+
+document.getElementById('btnCreatePrivateConn')?.addEventListener('click', async (ev) => {
+  const name = document.getElementById('accessServiceSelect')?.value;
+  if (!name) return toast('Select a service first');
+  const label = (document.getElementById('privateConnLabel')?.value || '').trim() || 'Private MCP';
+  ev.target.disabled = true;
+  try {
+    const res = await api(`/api/services/${encodeURIComponent(name)}/connections`, {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    });
+    showGeneratedPrivateConnURL(name, res);
+    toast('Private connection URL generated');
+    loadAccessForSelected();
+  } catch (e) {
+    toast('Create connection failed: ' + e.message);
+  } finally {
+    ev.target.disabled = false;
+  }
+});
+
+const inFlightTxDecisions = new Set();
+async function decideTx(name, challenge, decision, cardEl) {
+  if (inFlightTxDecisions.has(challenge)) return;
+  inFlightTxDecisions.add(challenge);
+  const btns = cardEl ? cardEl.querySelectorAll('button') : [];
+  btns.forEach((b) => { b.disabled = true; });
+  try {
+    const res = await api(`/api/services/${encodeURIComponent(name)}/decide-tx`, { method: 'POST', body: JSON.stringify({ challenge, decision }) });
+    if (decision === 'approve') {
+      toast('Operator approval committed — awaiting browser redirect & OAuth completion');
+    } else {
+      toast('Authorization request denied');
+    }
+    loadAccessForSelected();
+    return res;
+  } catch (e) {
+    btns.forEach((b) => { b.disabled = false; });
+    toast('Error: ' + e.message);
+  } finally {
+    inFlightTxDecisions.delete(challenge);
+  }
+}
+
+// Agent API key management (OCL-AGENT-008): create with one-time secret
+// display, rotate, and immediate revoke. The raw key is shown exactly once in
+// the DOM and never written to localStorage/sessionStorage or any inventory
+// response.
+const inFlightAgentCredActions = new Set();
+
+// One-time agent secrets must never be written into a panel that now
+// belongs to a different service (OCL-R28-018): if the operator switched
+// services while the request was in flight, show a stable completion
+// dialog naming the originating service instead — the secret is never
+// silently dropped.
+function showAgentSecretForService(originService, kind, res) {
+  const current = document.getElementById('accessServiceSelect')?.value;
+  if (current && current !== originService) {
+    showAgentSecretCrossService(originService, kind, res);
+    return;
+  }
+  showAgentSecret(originService, kind, res);
+}
+
+function showAgentSecretCrossService(originService, kind, res) {
+  const box = document.getElementById('agentCredSecretBox');
+  if (!box) return;
+  const cfg = res.mcp_client_config ? JSON.stringify(res.mcp_client_config, null, 2) : '';
+  const credID = res.credential?.id || res.rotated_credential_id || '';
+  box.dataset.service = originService;
+  box.style.display = '';
+  box.innerHTML = `
+    <div><strong>Agent API key ready — service: ${esc(originService)}</strong></div>
+    <div class="muted" style="margin-top:4px">You switched to another service while this ${kind === 'rotate' ? 'rotation' : 'creation'} was in flight. The key below belongs to <strong>${esc(originService)}</strong>${credID ? ` (credential ${esc(credID)})` : ''}, not the currently selected service. It is shown once — save it now.</div>
+    <div style="margin-top:6px;word-break:break-all"><code id="agentSecretValue">${esc(res.api_key)}</code></div>
+    <div class="muted" style="margin-top:6px">Endpoint: <code>${esc(res.mcp_url || '')}</code></div>
+    <div class="actions" style="margin-top:8px">
+      <button class="btn primary" id="btnCopyAgentSecret">Copy API Key</button>
+      ${cfg ? '<button class="btn" id="btnCopyAgentCfg">Copy MCP Client Config</button>' : ''}
+      ${credID ? `<button class="btn danger" id="btnRevokeUnseenAgentCred">Revoke ${esc(credID)}</button>` : ''}
+    </div>
+    ${cfg ? `<pre style="margin-top:8px;white-space:pre-wrap;word-break:break-all">${esc(cfg)}</pre>` : ''}`;
+  box.querySelector('#btnCopyAgentSecret')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(res.api_key);
+      toast('Copied API key');
+    } catch (_) {
+      toast('Select and copy the key above');
+    }
+  });
+  box.querySelector('#btnCopyAgentCfg')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(cfg);
+      toast('Copied MCP client config');
+    } catch (_) {
+      toast('Select and copy the config above');
+    }
+  });
+  box.querySelector('#btnRevokeUnseenAgentCred')?.addEventListener('click', async () => {
+    try {
+      await api(`/api/services/${encodeURIComponent(originService)}/agent-credentials/revoke`, {
+        method: 'POST',
+        body: JSON.stringify({ credential_id: credID }),
+      });
+      toast('Revoked unseen credential ' + credID + ' on ' + originService);
+    } catch (e) {
+      toast('Revoke failed: ' + e.message);
+    }
+  });
+}
+
+function showAgentSecret(serviceName, kind, res) {
+  const box = document.getElementById('agentCredSecretBox');
+  if (!box) return;
+  box.dataset.service = serviceName;
+  box.style.display = '';
+  const cfg = res.mcp_client_config ? JSON.stringify(res.mcp_client_config, null, 2) : '';
+  box.innerHTML = `
+    <div><strong>${kind === 'rotate' ? 'Replacement API key' : 'API key'} (shown once — save it now)</strong></div>
+    <div style="margin-top:6px;word-break:break-all"><code id="agentSecretValue">${esc(res.api_key)}</code></div>
+    <div class="muted" style="margin-top:6px">Endpoint: <code>${esc(res.mcp_url || '')}</code></div>
+    <div class="actions" style="margin-top:8px">
+      <button class="btn primary" id="btnCopyAgentSecret">Copy API Key</button>
+      ${cfg ? '<button class="btn" id="btnCopyAgentCfg">Copy MCP Client Config</button>' : ''}
+    </div>
+    ${cfg ? `<pre style="margin-top:8px;white-space:pre-wrap;word-break:break-all">${esc(cfg)}</pre>` : ''}`;
+  box.querySelector('#btnCopyAgentSecret')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(res.api_key);
+      toast('Copied API key');
+    } catch (_) {
+      toast('Select and copy the key above');
+    }
+  });
+  box.querySelector('#btnCopyAgentCfg')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(cfg);
+      toast('Copied MCP client config');
+    } catch (_) {
+      toast('Select and copy the config above');
+    }
+  });
+}
+
+function renderAgentCredentials(serviceName, list, effectiveStatus) {
+  const wrap = document.getElementById('agentCredsWrap');
+  if (!wrap) return;
+  if (!list.length) {
+    wrap.innerHTML = '<div class="muted">No agent API keys yet. Click "Generate API Key" above to connect an autonomous agent.</div>';
+    return;
+  }
+  wrap.innerHTML = '<table><thead><tr><th>Agent</th><th>Status</th><th>Expires</th><th></th></tr></thead><tbody></tbody></table>';
+  const tbody = wrap.querySelector('tbody');
+  const now = Date.now();
+  const eff = effectiveStatus || {};
+  for (const c of list) {
+    const tr = document.createElement('tr');
+    const revoked = !!c.revoked_at;
+    const expired = c.expires_at && (new Date(c.expires_at).getTime() < now);
+    // Prefer the relay's authoritative durable status (OCL-R28-017); fall
+    // back to the local revoked/expired computation when it is absent
+    // (older relay). Service availability is intentionally not mixed in.
+    const known = ['active', 'expired', 'revoked', 'identity_revoked', 'policy_denied'];
+    const state = known.includes(eff[c.id]) ? eff[c.id] : (revoked ? 'revoked' : expired ? 'expired' : 'unknown');
+    const stateLabel = ({active:'Active', expired:'Expired', revoked:'Revoked', identity_revoked:'Identity revoked', policy_denied:'Policy denied', unknown:'Unverified'})[state];
+    tr.innerHTML = `
+      <td><strong>${esc(c.label || 'Agent')}</strong><div class="muted">${esc(c.id)}${c.client_id ? ' · ' + esc(c.client_id) : ''}</div></td>
+      <td>${esc(stateLabel)}${c.last_used_at ? `<div class="muted">last used ${esc(c.last_used_at.slice(0, 10))}</div>` : ''}</td>
+      <td class="muted">${esc((c.expires_at || '').slice(0, 10))}</td>
+      <td class="actions">
+        ${state === 'active' ? '<button class="btn" data-act="rotate">Rotate</button>' : ''}
+        ${state !== 'revoked' ? '<button class="btn danger" data-act="revoke">Revoke</button>' : ''}
+      </td>`;
+    tr.querySelector('[data-act="rotate"]')?.addEventListener('click', async (ev) => {
+      const k = 'rot:' + c.id;
+      if (inFlightAgentCredActions.has(k)) return;
+      inFlightAgentCredActions.add(k);
+      ev.target.disabled = true;
+      try {
+        const res = await api(`/api/services/${encodeURIComponent(serviceName)}/agent-credentials/rotate`, {
+          method: 'POST',
+          body: JSON.stringify({ credential_id: c.id }),
+        });
+        // Tag captured at call time: if the operator switched services
+        // while this request was in flight, the secret must surface for
+        // the ORIGINATING service, never the now-selected one (OCL-R28-018).
+        showAgentSecretForService(serviceName, 'rotate', res);
+        toast('Rotated agent credential ' + c.id + ' on ' + serviceName);
+        loadAccessForSelected();
+      } catch (e) {
+        toast('Rotate failed: ' + e.message);
+      } finally {
+        inFlightAgentCredActions.delete(k);
+      }
+    });
+    tr.querySelector('[data-act="revoke"]')?.addEventListener('click', async (ev) => {
+      const k = 'rev:' + c.id;
+      if (inFlightAgentCredActions.has(k)) return;
+      inFlightAgentCredActions.add(k);
+      ev.target.disabled = true;
+      try {
+        await api(`/api/services/${encodeURIComponent(serviceName)}/agent-credentials/revoke`, {
+          method: 'POST',
+          body: JSON.stringify({ credential_id: c.id }),
+        });
+        toast('Revoked agent credential ' + c.id);
+        loadAccessForSelected();
+      } catch (e) {
+        toast('Revoke failed: ' + e.message);
+      } finally {
+        inFlightAgentCredActions.delete(k);
+      }
+    });
+    tbody.appendChild(tr);
+  }
+}
+
+document.getElementById('btnCreateAgentCred')?.addEventListener('click', async (ev) => {
+  const name = document.getElementById('accessServiceSelect')?.value;
+  if (!name) return toast('Select a service first');
+  const label = (document.getElementById('agentCredLabel')?.value || '').trim();
+  const days = parseInt(document.getElementById('agentCredDays')?.value || '30', 10);
+  ev.target.disabled = true;
+  try {
+    const res = await api(`/api/services/${encodeURIComponent(name)}/agent-credentials`, {
+      method: 'POST',
+      body: JSON.stringify({ label, ttl_seconds: days * 24 * 3600 }),
+    });
+    // Tag captured at call time (OCL-R28-018): a late response after a
+    // service switch must not write the secret into the other service's
+    // panel and must never be silently dropped.
+    showAgentSecretForService(name, 'create', res);
+    toast('Agent API key generated for ' + name);
+    loadAccessForSelected();
+  } catch (e) {
+    toast('Create agent credential failed: ' + e.message);
+  } finally {
+    ev.target.disabled = false;
+  }
+});
 
 document.getElementById('btnCopyAccessUrl').addEventListener('click', () => {
   const u = document.getElementById('connectUrlBox').textContent;
@@ -242,12 +646,29 @@ async function connectGemini(opts = {}) {
     });
     const box = document.getElementById('geminiResultBox');
     box.style.display = 'block';
+    box.dataset.service = name;
+    const rawSecret = r.client_secret || '';
+    // Mask one-time client secret by default with explicit reveal/copy controls (OCL-RR-UX-006).
     box.innerHTML = `<strong>Gemini / Google OAuth Client (${r.idempotent ? 'Already Configured — Idempotent' : 'Provisioned'} · policy=${esc(r.refresh_policy || 'google_confidential')}):</strong><br>
       MCP URL: <code>${esc(r.url)}</code><br>
       Client ID: <code>${esc(r.client_id)}</code><br>
-      ${r.client_secret ? `One-time Client Secret: <code>${esc(r.client_secret)}</code><br>` : ''}
+      ${rawSecret ? `One-time Client Secret: <code id="geminiSecretVal">••••••••••••••••</code> <button class="btn" id="btnToggleGeminiSecret" type="button">Reveal</button> <button class="btn" id="btnCopyGeminiSecret" type="button">Copy</button><br>` : ''}
       <span class="muted">${esc(r.detail || '')}</span>`;
-    loadAccessForSelected();
+    if (rawSecret) {
+      let revealed = false;
+      const valEl = document.getElementById('geminiSecretVal');
+      const toggleBtn = document.getElementById('btnToggleGeminiSecret');
+      const copyBtn = document.getElementById('btnCopyGeminiSecret');
+      toggleBtn?.addEventListener('click', () => {
+        revealed = !revealed;
+        valEl.textContent = revealed ? rawSecret : '••••••••••••••••';
+        toggleBtn.textContent = revealed ? 'Hide' : 'Reveal';
+      });
+      copyBtn?.addEventListener('click', () => {
+        navigator.clipboard?.writeText(rawSecret).then(() => toast('Copied one-time client secret'));
+      });
+    }
+    loadAccessForSelected({ keepGeminiBox: true });
   } catch (e) { toast('Gemini connect error: ' + e.message); }
 }
 
@@ -410,14 +831,153 @@ document.getElementById('btnSavePerms').addEventListener('click', async () => {
 
 // ==================== SETUP, UPDATES & DIAGNOSTICS ====================
 
+function computeFirstRunStage(status, services, pendingCount) {
+  const svcs = services || [];
+  const enrolled = Boolean(status?.key_id);
+  const reachable = Boolean(status?.relay_reachable);
+  const published = svcs.some(s => Boolean(s.public_url));
+  const recovering = svcs.some(s =>
+    s.desired_state === 'enabled' &&
+    (s.operation_phase === 'RECOVERY_NEEDED' || s.operation_phase === 'APPLYING' || s.observed_state === 'FAULTED')
+  );
+  const verified = svcs.some(s =>
+    s.desired_state === 'enabled' &&
+    s.observed_state === 'SERVING' &&
+    s.health === 'READY' &&
+    s.current_runtime_verified === true &&
+    s.configuration_applied === true
+  );
+  if (!enrolled) {
+    return { cls: 'warn', label: 'Installed · not enrolled', detail: 'Enroll this device with your relay to start publishing services.' };
+  }
+  if (!reachable) {
+    return { cls: 'warn', label: 'Enrolled · relay unreachable', detail: 'Check relay connectivity and TLS certificate status.' };
+  }
+  if (!published) {
+    return { cls: 'warn', label: 'Enrolled · ready to publish', detail: 'Add a service on the Services tab to publish your first HTTPS endpoint.' };
+  }
+  if (recovering) {
+    return { cls: 'warn', label: 'Recovering', detail: 'One or more services are applying configuration or recovering runtime proof.' };
+  }
+  if (pendingCount > 0) {
+    return { cls: 'warn', label: `Awaiting authorization (${pendingCount})`, detail: 'Review and approve the pending OAuth request on the Access tab.' };
+  }
+  if (verified) {
+    return { cls: 'ok', label: 'Connected', detail: 'Relay reachable and at least one published service is runtime-verified.' };
+  }
+  return { cls: 'warn', label: 'Published · verification pending', detail: 'Service URL bound; awaiting verified runtime readiness.' };
+}
+
 function renderSetup() {
   const v = state.status?.version || {};
-  document.getElementById('setupStatusBox').innerHTML = `
+  const onb = state.onboarding;
+  const box = document.getElementById('setupStatusBox');
+  if (!box) return;
+  let stageHTML = '';
+  if (onb && Array.isArray(onb.stages)) {
+    const pillCls = st => st === 'complete' ? 'ok' : (st === 'blocked' ? 'bad' : 'warn');
+    stageHTML = `
+      <div class="row" style="margin-bottom:8px">
+        <strong>Onboarding Stage:</strong>
+        <span class="pill ${onb.setup_blocker ? 'bad' : (onb.current_stage === 'maintain' ? 'ok' : 'warn')}">${esc(onb.current_stage || 'configure')}</span>
+      </div>
+      <div id="onboardingStages" style="margin-bottom:12px">
+        ${onb.stages.map(s => `
+          <div style="padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.08)">
+            <div class="row">
+              <strong>${esc(s.title)}</strong>
+              <span class="pill ${pillCls(s.status)}">${esc(s.status)}</span>
+              ${s.requires_elevation ? '<span class="muted">(requires elevated shell)</span>' : ''}
+            </div>
+            <div class="muted">${esc(s.detail)}</div>
+            ${s.id === 'enroll' && s.status !== 'complete' ? `
+              <form id="onboardingEnrollForm" class="row" style="margin-top:6px;gap:6px">
+                <input name="relay_url" placeholder="https://relay.example.org" value="${esc(onb.relay_url || '')}" required />
+                <input type="password" name="enrollment_code" autocomplete="off" placeholder="Enrollment code" required />
+                <button type="submit">Enroll</button>
+              </form>` : ''}
+            ${s.id === 'publish' && s.status !== 'complete' ? `
+              <div style="margin-top:6px"><button type="button" data-onb-action="publish">Publish First Service</button></div>` : ''}
+            ${s.id === 'connect' && (state.services || []).length > 0 ? `
+              <div class="row" style="margin-top:6px;gap:6px">
+                <select id="onbConnectSvc">${(state.services || []).map(sv => `<option value="${esc(sv.name)}">${esc(sv.name)}</option>`).join('')}</select>
+                <select id="onbConnectKind"><option value="chatgpt">ChatGPT</option><option value="claude">Claude</option><option value="cursor">Cursor</option><option value="generic">Generic MCP</option></select>
+                <button type="button" data-onb-action="connect-guide">Get Connection Guide</button>
+              </div>
+              <pre id="onbConnectGuideOut" class="muted" style="white-space:pre-wrap;margin-top:6px"></pre>` : ''}
+            ${s.id === 'maintain' && onb.needs_recovery_count > 0 ? `
+              <div style="margin-top:6px"><button type="button" data-onb-action="recover">Run Recovery (${onb.needs_recovery_count})</button></div>` : ''}
+            ${s.cli_command && s.requires_elevation ? `<div class="muted" style="margin-top:4px"><code>${esc(s.cli_command)}</code></div>` : ''}
+          </div>
+        `).join('')}
+      </div>`;
+  } else {
+    const stage = computeFirstRunStage(state.status, state.services, state.pendingCount || 0);
+    stageHTML = `
+      <div class="row" style="margin-bottom:8px">
+        <strong>Onboarding State:</strong>
+        <span class="pill ${stage.cls}">${esc(stage.label)}</span>
+      </div>
+      <div class="muted" style="margin-bottom:8px">${esc(stage.detail)}</div>`;
+  }
+  box.innerHTML = `
+    ${stageHTML}
     <div><strong>Relay:</strong> ${esc(state.status?.relay_url || 'not configured')}</div>
     <div><strong>Publisher Key:</strong> ${esc(state.status?.key_id || 'not enrolled')}</div>
     <div><strong>Version:</strong> ${esc(v.version || '')} (${esc((v.build_commit || '').slice(0, 12))}, dirty=${v.dirty})</div>
     <div><strong>Schema:</strong> V${esc(v.schema_version || '')}</div>
   `;
+  box.querySelector('#onboardingEnrollForm')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const form = e.target;
+    const btn = form.querySelector('button[type="submit"]');
+    const codeInput = form.querySelector('input[name="enrollment_code"]');
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    const fd = new FormData(form);
+    try {
+      await api('/api/onboarding/enroll', {
+        method: 'POST',
+        body: JSON.stringify({ relay_url: fd.get('relay_url'), enrollment_code: fd.get('enrollment_code') }),
+      });
+      toast('✓ Publisher enrolled');
+      refreshAll();
+    } catch (err) {
+      toast('Enrollment failed: ' + err.message);
+    } finally {
+      if (codeInput) codeInput.value = '';
+      if (btn) btn.disabled = false;
+    }
+  });
+  box.querySelector('[data-onb-action="publish"]')?.addEventListener('click', () => {
+    document.getElementById('addDialog')?.showModal();
+  });
+  box.querySelector('[data-onb-action="connect-guide"]')?.addEventListener('click', async () => {
+    const svc = box.querySelector('#onbConnectSvc')?.value || '';
+    const kind = box.querySelector('#onbConnectKind')?.value || 'generic';
+    try {
+      const g = await api('/api/onboarding/connect-guide', {
+        method: 'POST',
+        body: JSON.stringify({ service_name: svc, client_kind: kind }),
+      });
+      const out = box.querySelector('#onbConnectGuideOut');
+      if (out) out.textContent = `URL: ${g.public_url}\nScopes: ${(g.required_scopes || []).join(' ')}\n` + (g.steps || []).join('\n');
+    } catch (err) { toast('Connection guide error: ' + err.message); }
+  });
+  box.querySelector('[data-onb-action="recover"]')?.addEventListener('click', async () => {
+    try {
+      const r = await api('/api/onboarding/recover', { method: 'POST', body: '{}' });
+      const errs = Array.isArray(r.errors) ? r.errors : [];
+      const results = Array.isArray(r.results) ? r.results : [];
+      if (!r.ok || errs.length > 0) {
+        toast(`Recovery partial/failed (recovered=${r.recovered || 0}, errors=${errs.length}): ${errs.join('; ')}`);
+      } else {
+        const pending = results.filter(x => x.disposition === 'awaiting_proof' || x.disposition === 'inspect_only').length;
+        toast(`✓ Recovery sweep: recovered=${r.recovered || 0}, pending=${pending}`);
+      }
+      refreshAll();
+    } catch (err) { toast('Recovery error: ' + err.message); }
+  });
 }
 
 document.getElementById('btnCheckUpdates')?.addEventListener('click', async () => {
@@ -459,3 +1019,21 @@ document.getElementById('addServiceForm').addEventListener('submit', async e => 
 });
 
 refreshAll();
+
+// OCL-RR-UX-005 / OCL-R3-UX-005: Single-flight visibility-aware polling so
+// incoming OAuth approval requests surface automatically without overlapping
+// slow-relay requests or polling while hidden / off-tab.
+let accessPollInFlight = false;
+setInterval(async () => {
+  if (document.visibilityState !== 'visible' || accessPollInFlight) return;
+  const tab = document.getElementById('tab-access');
+  if (tab && !tab.classList.contains('active')) return;
+  const sel = document.getElementById('accessServiceSelect');
+  if (!sel || !sel.value) return;
+  accessPollInFlight = true;
+  try {
+    await loadAccessForSelected({ keepGeminiBox: true });
+  } finally {
+    accessPollInFlight = false;
+  }
+}, 5000);

@@ -106,7 +106,7 @@ test('signatures verify under the derived public key (ed25519)', () => {
 function relayListResponse() {
   return {
     publications: [{
-      route_id: 'ZyTjyKtv8cWzCILrqcaaVg', external_host: 'relay.example.org', url: 'https://relay.example.org/r/ZyTjyKtv8cWzCILrqcaaVg/mcp',
+      route_id: 'fixture-route', external_host: 'relay.example.org', url: 'https://relay.example.org/r/fixture-route/mcp',
       profile: 'upstream-oauth', pub_name: 'funnel-oauth', lease_id: 'lse-1',
       created_at: '2026-11-01T00:00:00Z', revoked_at: null, verified_at: '2026-11-01T00:01:00Z',
     }, {
@@ -125,10 +125,10 @@ test('list maps relay fields to typed publications (state is publication state)'
   });
   const pubs = await client.list();
   assert.equal(pubs.length, 2);
-  assert.equal(pubs[0].id, 'ZyTjyKtv8cWzCILrqcaaVg');
+  assert.equal(pubs[0].id, 'fixture-route');
   assert.equal(pubs[0].label, 'funnel-oauth');
   assert.equal(pubs[0].state, 'active');
-  assert.equal(pubs[0].publicUrl, 'https://relay.example.org/r/ZyTjyKtv8cWzCILrqcaaVg/mcp');
+  assert.equal(pubs[0].publicUrl, 'https://relay.example.org/r/fixture-route/mcp');
   assert.equal(pubs[1].state, 'pending');
   assert.ok(calls[0].opts.headers['X-Ocliv-Sig']);
   assert.equal(calls[0].opts.headers['X-Ocliv-Key'], calls[0].opts.headers['X-Ocliv-Key']);
@@ -153,7 +153,7 @@ test('malformed relay JSON fails closed', async () => {
 
 test('get finds by exact id, rejects unknown and traversal', async () => {
   const client = new NativeOclivClient(loadNativeConfig(keyEnv()), async () => json(relayListResponse()));
-  assert.equal((await client.get('ZyTjyKtv8cWzCILrqcaaVg')).label, 'funnel-oauth');
+  assert.equal((await client.get('fixture-route')).label, 'funnel-oauth');
   await assert.rejects(client.get('missing-route-1'), { code: 'NOT_FOUND' });
   await assert.rejects(client.get('../evil'), { code: 'INVALID_ID' });
 });

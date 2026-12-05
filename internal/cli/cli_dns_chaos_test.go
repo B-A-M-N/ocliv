@@ -16,7 +16,7 @@ import (
 func TestEnrollRefusesCleartextLANRelay(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	for _, raw := range []string{
-		"http://10.9.66.20:8080",
+		"http://192.168.50.20:8080",
 		"http://relay.ocliv.test:8080",
 	} {
 		if _, code := performEnroll(raw, "DUMMYCODE", ""); code != apperr.ExitCLIValidation {

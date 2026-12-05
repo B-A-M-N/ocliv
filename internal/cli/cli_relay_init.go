@@ -60,6 +60,7 @@ type initConfig struct {
 	dnsEnv                   string
 	allowReserved            bool
 	autoApproveRedirectHosts string
+	edgeSocket               string
 }
 
 func parseRelayInit(argv []string) (initConfig, int) {
@@ -97,6 +98,11 @@ func parseRelayInit(argv []string) (initConfig, int) {
 		case a == "--auto-approve-redirect-hosts" && i+1 < len(argv):
 			i++
 			c.autoApproveRedirectHosts = argv[i]
+		case strings.HasPrefix(a, "--edge-socket="):
+			c.edgeSocket = strings.TrimPrefix(a, "--edge-socket=")
+		case a == "--edge-socket" && i+1 < len(argv):
+			i++
+			c.edgeSocket = argv[i]
 		case strings.HasPrefix(a, "--out="):
 			c.outDir = strings.TrimPrefix(a, "--out=")
 		case a == "--out" && i+1 < len(argv):
@@ -358,6 +364,10 @@ func buildInitFiles(cfg initConfig) map[string]string {
 	if cfg.autoApproveRedirectHosts != "" {
 		fmt.Fprintf(&env, "OCLIV_AUTO_APPROVE_REDIRECT_HOSTS=%s\n", cfg.autoApproveRedirectHosts)
 	}
+	if strings.TrimSpace(cfg.edgeSocket) != "" {
+		fmt.Fprintf(&env, "OCLIV_EDGE_SOCKET=%s\n", strings.TrimSpace(cfg.edgeSocket))
+		fmt.Fprintf(&env, "OCLIV_EDGE_SOCKET_GROUP=%s\n", setup.EdgeAccessGroup)
+	}
 	fmt.Fprintf(&env, "OCLIV_EDGE_MODE=%s\n", cfg.edge)
 	files["relay.env"] = env.String()
 	caddy := edgecaddy.SingleHost()
@@ -365,6 +375,9 @@ func buildInitFiles(cfg initConfig) map[string]string {
 		caddy = edgecaddy.Wildcard()
 	} else if cfg.edge == "tunnel" {
 		caddy = edgecaddy.TunnelOnDemand()
+	}
+	if sock := strings.TrimSpace(cfg.edgeSocket); sock != "" {
+		caddy = strings.ReplaceAll(caddy, "reverse_proxy 127.0.0.1:8080", "reverse_proxy unix/"+sock)
 	}
 	host := cfg.mcpHost
 	if host == "" {
@@ -380,7 +393,7 @@ func buildInitFiles(cfg initConfig) map[string]string {
 	// application's config. Validation checks below are
 	// substring-based and unaffected by this leading comment line.
 	files["Caddyfile"] = setup.ManagedMarker + " (Caddyfile)\n" + caddy
-	files["ocliv-relay.service"] = setup.ManagedMarker + " (systemd unit)\n" + edgesystemd.RelayUnit()
+	files["ocliv-relay.service"] = setup.ManagedMarker + " (systemd unit)\n" + edgesystemd.RelayUnitForEdgeSocket(cfg.edgeSocket)
 	var dns strings.Builder
 	if cfg.edge == "single-host" {
 		fmt.Fprintf(&dns, "%s      A     <relay IPv4>\n", host)
@@ -447,11 +460,16 @@ func checkInitDir(outDir string) []string {
 	if strings.Contains(string(caddy), "{$") {
 		fail("Caddyfile: unsubstituted placeholder remains")
 	}
-	// The edge must terminate TLS in front of the loopback relay and
-	// preserve the header contract the relay trusts: overwrite
-	// X-Forwarded-For/Proto, strip any smuggled X-Forwarded-Host.
+	// The edge must terminate TLS in front of the relay (via restricted Unix
+	// socket when OCLIV_EDGE_SOCKET is set, or loopback TCP for legacy configs)
+	// and preserve the header contract: overwrite X-Forwarded-For/Proto, strip
+	// any smuggled X-Forwarded-Host.
+	wantUpstream := "reverse_proxy 127.0.0.1:8080"
+	if sock := strings.TrimSpace(env["OCLIV_EDGE_SOCKET"]); sock != "" {
+		wantUpstream = "reverse_proxy unix/" + sock
+	}
 	for _, want := range []string{
-		"reverse_proxy 127.0.0.1:8080",
+		wantUpstream,
 		"header_up X-Forwarded-For",
 		"header_up X-Forwarded-Proto",
 		"header_up -X-Forwarded-Host",

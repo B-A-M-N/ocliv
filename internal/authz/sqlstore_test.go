@@ -42,7 +42,15 @@ func applySchema(t *testing.T, db *sql.DB) {
 		   trust_policy_id TEXT NOT NULL DEFAULT '',
 		   owner_issuer TEXT NOT NULL DEFAULT '',
 		   owner_subject TEXT NOT NULL DEFAULT '',
+		   allowed_scopes TEXT NOT NULL DEFAULT 'mcp:tools offline_access',
 		   PRIMARY KEY (client_id, tenant_id, route_id))`,
+		`CREATE TABLE authz_publication_policies (
+		   tenant_id TEXT NOT NULL, route_id TEXT NOT NULL,
+		   purpose TEXT NOT NULL DEFAULT 'mcp',
+		   allowed_scopes TEXT NOT NULL DEFAULT 'mcp:tools offline_access',
+		   revision INTEGER NOT NULL DEFAULT 1,
+		   updated_at TEXT NOT NULL,
+		   PRIMARY KEY (tenant_id, route_id))`,
 		`CREATE TABLE authz_codes (code TEXT PRIMARY KEY, client_id TEXT NOT NULL,
 		   tenant_id TEXT NOT NULL, route_id TEXT NOT NULL, redirect_uri TEXT NOT NULL,
 		   challenge TEXT NOT NULL, challenge_method TEXT NOT NULL,
@@ -56,7 +64,8 @@ func applySchema(t *testing.T, db *sql.DB) {
 		   expires_at TEXT NOT NULL, consumed_at TEXT,
 		   decision TEXT NOT NULL DEFAULT 'pending',
 		   decided_at TEXT,
-		   decided_by_key_id TEXT NOT NULL DEFAULT '')`,
+		   decided_by_key_id TEXT NOT NULL DEFAULT '',
+		   browser_proof_hash TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE authz_issuer_key (id INTEGER PRIMARY KEY CHECK (id = 1),
 			   kid TEXT NOT NULL, priv BLOB NOT NULL, created_at TEXT NOT NULL)`,
 		`CREATE TABLE authz_revocations (jti TEXT PRIMARY KEY, client_id TEXT NOT NULL,
@@ -70,6 +79,7 @@ func applySchema(t *testing.T, db *sql.DB) {
 			   kind TEXT NOT NULL, redirect_uris_json TEXT NOT NULL,
 			   enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, revoked_at TEXT)`,
 		`CREATE TABLE authz_opaque_refresh (token_hash TEXT PRIMARY KEY,
+			   family_id TEXT NOT NULL DEFAULT '',
 			   client_id TEXT NOT NULL, tenant_id TEXT NOT NULL, route_id TEXT NOT NULL,
 			   scope TEXT NOT NULL DEFAULT '',
 			   expires_at TEXT NOT NULL, absolute_expires_at TEXT NOT NULL,
@@ -95,7 +105,13 @@ func applySchema(t *testing.T, db *sql.DB) {
 			   publication_generation INTEGER NOT NULL DEFAULT 0, stage TEXT NOT NULL,
 			   transport_ok INTEGER NOT NULL DEFAULT 1,
 			   result_category TEXT NOT NULL DEFAULT 'ok', is_synthetic INTEGER NOT NULL DEFAULT 0,
-			   observed_at TEXT NOT NULL)`,
+			   observed_at TEXT NOT NULL, mcp_op_kind TEXT NOT NULL DEFAULT '',
+			   publisher_generation INTEGER NOT NULL DEFAULT 0, exchange_id TEXT NOT NULL DEFAULT '',
+			   request_id_fingerprint TEXT NOT NULL DEFAULT '', request_classified INTEGER NOT NULL DEFAULT 0,
+			   response_correlated INTEGER NOT NULL DEFAULT 0, response_committed INTEGER NOT NULL DEFAULT 0,
+			   protocol_validated INTEGER NOT NULL DEFAULT 0, application_succeeded INTEGER NOT NULL DEFAULT 0,
+			   terminal_outcome TEXT NOT NULL DEFAULT '', credential_kind TEXT NOT NULL DEFAULT '',
+			   admitted_at TEXT NOT NULL DEFAULT '', publisher_lease_id TEXT NOT NULL DEFAULT '')`,
 	} {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("schema: %v", err)
@@ -141,6 +157,36 @@ func TestSQLStoreGrantLifecycle(t *testing.T) {
 	g, _ = s.GetGrant("cli_1", "t", "r")
 	if g.Status != GrantRevoked {
 		t.Fatalf("status=%q", g.Status)
+	}
+}
+
+func TestSQLStoreHostObservationIdentityRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+	applySchema(t, db)
+	s := NewSQLStore(db)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	want := HostObservation{
+		TenantID: "t1", RouteID: "r1", CanonicalURL: "https://relay/r/r1/mcp",
+		PublicationGeneration: 5, PublisherGeneration: 8, ExchangeID: "req-opaque",
+		RequestFingerprint: "fingerprint", RequestClassified: true, ResponseCorrelated: true,
+		ResponseCommitted: true, ProtocolValidated: true, ApplicationSucceeded: true,
+		TerminalOutcome: "complete", CredentialKind: "agent", PublisherLeaseID: "lse-1", AdmittedAt: now.Add(-time.Second),
+		Stage: StageClientMCPObserved, MCPOpKind: MCPOpKindToolsCall,
+		TransportStatus: "ok", ResultCategory: "ok", ObservedAt: now,
+	}
+	if err := s.RecordHostObservation(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListHostObservations("t1", "r1", 1)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("list: got=%+v err=%v", got, err)
+	}
+	if got[0].PublicationGeneration != want.PublicationGeneration || got[0].PublisherGeneration != want.PublisherGeneration ||
+		got[0].ExchangeID != want.ExchangeID || got[0].RequestFingerprint != want.RequestFingerprint ||
+		!got[0].RequestClassified || !got[0].ResponseCorrelated || !got[0].ResponseCommitted ||
+		!got[0].ProtocolValidated || !got[0].ApplicationSucceeded || got[0].TerminalOutcome != want.TerminalOutcome ||
+		got[0].CredentialKind != want.CredentialKind || got[0].PublisherLeaseID != want.PublisherLeaseID || !got[0].AdmittedAt.Equal(want.AdmittedAt) {
+		t.Fatalf("observation identity changed on round trip: got=%+v want=%+v", got[0], want)
 	}
 }
 

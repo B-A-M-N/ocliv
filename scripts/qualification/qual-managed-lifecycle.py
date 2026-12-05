@@ -15,6 +15,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 RC = os.environ["RC3_DIR"]
 BIN = RC + "/bin/ocliv"
@@ -23,6 +24,8 @@ DB = DATA + "/ocliv.db"
 HOME = RC + "/home"
 ROUTE = os.environ["RC_ROUTE_ID"]
 MCP_URL = os.environ["RC_MCP_URL"]
+MCP_ORIGIN = urlsplit(MCP_URL)
+RELAY_ORIGIN = urlunsplit((MCP_ORIGIN.scheme, MCP_ORIGIN.netloc, "", "", ""))
 BASE = MCP_URL.rsplit("/mcp", 1)[0]
 
 results = []
@@ -105,7 +108,7 @@ def main():
         return 1
     open(RC + "/code2.txt", "w").write(enroll[0])
     os.makedirs(RC + "/home2", exist_ok=True)
-    rc2, out = oc("login", "--relay", "https://pop-os.tail8d285a.ts.net",
+    rc2, out = oc("login", "--relay", RELAY_ORIGIN,
                   "--code-file", RC + "/code2.txt", home=RC + "/home2")
     check("6i the second key enrolled", rc2 == 0, out.strip()[-120:])
     keys = db_query("SELECT id FROM agent_keys WHERE tenant_id='rctenant'")

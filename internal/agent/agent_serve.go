@@ -10,8 +10,6 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,6 +19,7 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/config"
 	"github.com/B-A-M-N/ocliv/internal/limits"
 	"github.com/B-A-M-N/ocliv/internal/protocol"
+	"github.com/B-A-M-N/ocliv/internal/proxy"
 )
 
 func rand01() float64 { return rand.Float64() }
@@ -93,42 +92,6 @@ func (rn *Runner) dropStaleLease(leaseID string) {
 		return
 	}
 	_ = store.Remove(leaseID)
-}
-
-// atomicWriteFile replaces path via temp file and rename in the same
-// directory (same filesystem), with restricted permissions from
-// creation, file fsync before rename, and directory fsync after.
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op once renamed
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	if dfd, err := os.Open(dir); err == nil {
-		_ = dfd.Sync()
-		_ = dfd.Close()
-	}
-	return nil
 }
 
 // serve accepts streams until the session dies or ctx ends. Context
@@ -211,7 +174,7 @@ func (rn *Runner) handleStream(ctx context.Context, stream net.Conn, att Attache
 		rn.serveLocalWS(ctx, stream, head)
 		return
 	}
-	rn.serveLocalHTTP(ctx, stream, head)
+	rn.serveLocalHTTPWithCaps(ctx, stream, head, att.Capabilities)
 }
 
 // localClient returns the loopback-only HTTP client (D06). No proxy, no
@@ -286,8 +249,21 @@ func itoaPort(p int) string {
 	return string(buf[i:])
 }
 
-// serveLocalHTTP forwards one HTTP exchange to the fixed loopback target.
+// serveLocalHTTP forwards one HTTP exchange to the fixed loopback target with
+// full modern transport capabilities enabled (used by direct unit tests).
 func (rn *Runner) serveLocalHTTP(ctx context.Context, stream net.Conn, head protocol.RequestHead) {
+	rn.serveLocalHTTPWithCaps(ctx, stream, head, []string{
+		protocol.CapabilityEscapedPathV1,
+		protocol.CapabilityMultiValueHeadersV1,
+		protocol.CapabilityTrailersV1,
+		protocol.CapabilityRequestTrailersV1,
+	})
+}
+
+// serveLocalHTTPWithCaps forwards one HTTP exchange to the fixed loopback
+// target while enforcing symmetrically negotiated transport capabilities on
+// response frames (OCL-R14-007, OCL-R14-008).
+func (rn *Runner) serveLocalHTTPWithCaps(ctx context.Context, stream net.Conn, head protocol.RequestHead, negotiatedCaps []string) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Exactly one reader ever consumes the stream (the streamReader below):
@@ -295,9 +271,15 @@ func (rn *Runner) serveLocalHTTP(ctx context.Context, stream net.Conn, head prot
 	// (E04). Relay aborts surface as frame errors inside Read.
 	sr := &streamReader{stream: stream}
 	body := sr
-	path := head.Path
+	path := head.RawPath
+	if path == "" {
+		path = head.Path
+	}
 	if path == "" {
 		path = "/"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
 	}
 	if head.RawQuery != "" {
 		path += "?" + head.RawQuery
@@ -308,7 +290,7 @@ func (rn *Runner) serveLocalHTTP(ctx context.Context, stream net.Conn, head prot
 		return
 	}
 	req.Host = rn.upstreamHost()
-	for k, v := range head.Headers {
+	addRequestHeader := func(k, v string) {
 		if strings.EqualFold(k, "Cookie") {
 			for _, c := range strings.Split(v, ";") {
 				c = strings.TrimSpace(c)
@@ -322,11 +304,30 @@ func (rn *Runner) serveLocalHTTP(ctx context.Context, stream net.Conn, head prot
 				}
 				req.AddCookie(&http.Cookie{Name: parts[0], Value: val})
 			}
-			continue
+			return
 		}
-		req.Header.Set(k, v)
+		req.Header.Add(k, v)
 	}
-	if head.BodyKnown && head.BodyLen >= 0 {
+	if len(head.HeaderFields) > 0 {
+		for _, f := range head.HeaderFields {
+			addRequestHeader(f.Name, f.Value)
+		}
+	} else {
+		for k, v := range head.Headers {
+			addRequestHeader(k, v)
+		}
+	}
+	// OCL-R14-007: Preserve declared streaming request trailers without
+	// buffering the request body. Go's http.Transport emits req.Trailer only
+	// for chunked requests (ContentLength == -1) once req.Body returns io.EOF.
+	if declaredReqTrailers := proxy.SanitizeDeclaredTrailerNames(head.DeclaredTrailers); len(declaredReqTrailers) > 0 {
+		req.Trailer = make(http.Header, len(declaredReqTrailers))
+		for _, tr := range declaredReqTrailers {
+			req.Trailer[tr] = nil
+		}
+		req.ContentLength = -1
+		sr.reqTrailer = req.Trailer
+	} else if head.BodyKnown && head.BodyLen >= 0 {
 		req.ContentLength = head.BodyLen
 	}
 	ingressSecret := rn.IngressSecret
@@ -335,7 +336,16 @@ func (rn *Runner) serveLocalHTTP(ctx context.Context, stream net.Conn, head prot
 			ingressSecret = envSec
 		}
 	}
-	AttachVerifiedIngressHeaders(req, ingressSecret, head.Headers["X-Ocliv-Route"], head.Headers["X-Ocliv-Upstream-Sub"], "", time.Now())
+	verifiedRoute := head.VerifiedRoute
+	verifiedSubject := head.VerifiedSubject
+	verifiedScopes := strings.Join(head.VerifiedScopes, " ")
+	if verifiedSubject == "" {
+		// Rolling compatibility with older relays that only emit headers.
+		verifiedRoute = head.Headers["X-Ocliv-Route"]
+		verifiedSubject = head.Headers["X-Ocliv-Upstream-Sub"]
+		verifiedScopes = ""
+	}
+	AttachVerifiedIngressHeaders(req, ingressSecret, verifiedRoute, verifiedSubject, verifiedScopes, time.Now())
 	resp, err := rn.localClient().Do(req)
 	if err != nil {
 		_ = sendAgentAbort(stream, "upstream_dial", "local service unreachable")
@@ -347,34 +357,25 @@ func (rn *Runner) serveLocalHTTP(ctx context.Context, stream net.Conn, head prot
 	// corrupt framing (P0-06): the relay reads an early head
 	// concurrently, so an in-flight upload never blocks the response.
 	defer resp.Body.Close()
-	// Trailers cannot be delivered intact: response headers are already
-	// committed upstream by the time trailers exist, and the relay has no
-	// trailer channel. Go surfaces announced trailers in resp.Trailer (the
-	// "Trailer" header itself is consumed by the transport), so check
-	// there. A response announcing trailers is explicitly rejected
-	// instead of being silently completed as if whole (E12).
-	if len(resp.Trailer) > 0 {
-		_ = sendAgentAbort(stream, "unsupported", "response trailers unsupported")
-		return
+	// OCL-R14-008: Symmetric capability enforcement on the response path.
+	// Emit HeaderFields and response trailer metadata ONLY when negotiated with
+	// the relay; always populate legacy Headers map for rolling compatibility.
+	sendMultiHeaders := hasCapability(negotiatedCaps, protocol.CapabilityMultiValueHeadersV1)
+	sendRespTrailers := hasCapability(negotiatedCaps, protocol.CapabilityTrailersV1)
+	var declaredTrailers []string
+	if sendRespTrailers {
+		declaredTrailers = proxy.DeclaredTrailerNames(resp.Trailer)
 	}
-	// No drain: the Transport owns body consumption from here. The stream is
-	// single-use; unread frames are discarded at Close. A second reader here
-	// would race the Transport and corrupt framing (E04).
-	outHeaders := map[string]string{}
-	for k, vs := range resp.Header {
-		// Set-Cookie uses newline separation: the relay splits it back
-		// into separate cookie lines (ResponseHeadersToPublic). Comma
-		// joining would merge distinct cookies into one broken line.
-		if strings.EqualFold(k, "Set-Cookie") {
-			outHeaders[k] = strings.Join(vs, "\n")
-			continue
-		}
-		outHeaders[k] = strings.Join(vs, ", ")
-	}
+	outFields := proxy.SanitizeResponseHeaderFields(resp.Header)
+	outHeaders := proxy.FlattenHeaderFields(outFields, true)
 	rh := protocol.ResponseHead{
 		Type: "response_head", Proto: protocol.Version, RequestID: head.RequestID,
 		Status: resp.StatusCode, Headers: outHeaders,
-		BodyKnown: resp.ContentLength >= 0, BodyLen: resp.ContentLength,
+		DeclaredTrailers: declaredTrailers,
+		BodyKnown:        resp.ContentLength >= 0, BodyLen: resp.ContentLength,
+	}
+	if sendMultiHeaders {
+		rh.HeaderFields = outFields
 	}
 	raw, _ := protocol.MarshalJSON(rh)
 	if err := protocol.WriteFrame(stream, protocol.FResponseHead, raw); err != nil {
@@ -399,15 +400,16 @@ func (rn *Runner) serveLocalHTTP(ctx context.Context, stream net.Conn, head prot
 			return
 		}
 	}
-	trailers := map[string]string{}
-	for k, vs := range resp.Trailer {
-		trailers[k] = strings.Join(vs, ", ")
-	}
-	endRaw, _ := protocol.MarshalJSON(protocol.EndFrame{
+	endFrame := protocol.EndFrame{
 		Type:           "response_end",
-		Trailers:       trailers,
 		RequestIgnored: sr.closedByTransport.Load() && !sr.eofReached.Load(),
-	})
+	}
+	if sendRespTrailers {
+		trailerFields := proxy.SanitizeTrailerFields(resp.Trailer)
+		endFrame.TrailerFields = trailerFields
+		endFrame.Trailers = proxy.FlattenHeaderFields(trailerFields, false)
+	}
+	endRaw, _ := protocol.MarshalJSON(endFrame)
 	_ = protocol.WriteFrame(stream, protocol.FResponseEnd, endRaw)
 }
 
@@ -418,6 +420,7 @@ type streamReader struct {
 	stream            net.Conn
 	buf               []byte
 	done              bool
+	reqTrailer        http.Header
 	eofReached        atomic.Bool
 	closedByTransport atomic.Bool
 }
@@ -446,6 +449,9 @@ func (sr *streamReader) Read(p []byte) (int, error) {
 		case protocol.FRequestEnd:
 			var end protocol.EndFrame
 			_ = json.Unmarshal(data, &end)
+			if sr.reqTrailer != nil && (len(end.TrailerFields) > 0 || len(end.Trailers) > 0) {
+				proxy.ApplyRequestTrailersToUpstream(sr.reqTrailer, end.TrailerFields, end.Trailers)
+			}
 			sr.done = true
 			sr.eofReached.Store(true)
 			return 0, io.EOF

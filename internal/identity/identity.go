@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/B-A-M-N/ocliv/internal/apperr"
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 )
 
 // Handshake domain separation. Never sign ambiguous payloads (B06).
@@ -179,27 +180,15 @@ func syncParentDir(dir string) error {
 }
 
 // Load reads a key file via a single O_NOFOLLOW file descriptor, verifying
-// regular-file type and owner-only 0600 permissions before reading (P0-2, B08).
+// regular-file type and owner-only 0600 permissions before reading (P0-2, B08, SEC-002).
 func Load(path string) (*KeyPair, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	const maxKeyFileBytes = 256
+	raw, err := secfile.ReadProtectedFile(path, maxKeyFileBytes)
 	if err != nil {
-		return nil, apperr.E(apperr.CodeEnrollAuth, "no agent enrollment found; run `ocliv login` first", err)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, apperr.E(apperr.CodeEnrollAuth, "stat agent key", err)
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, apperr.E(apperr.CodeEnrollAuth, "agent key is not a regular file", nil)
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return nil, apperr.E(apperr.CodeEnrollAuth,
-			fmt.Sprintf("agent key %s has unsafe permissions %o; want 0600", path, fi.Mode().Perm()), nil)
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 256))
-	if err != nil {
-		return nil, apperr.E(apperr.CodeEnrollAuth, "reading agent key", err)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, apperr.E(apperr.CodeEnrollAuth, "no agent enrollment found; run `ocliv login` first", err)
+		}
+		return nil, apperr.E(apperr.CodeEnrollAuth, err.Error(), err)
 	}
 	seed, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
 	if err != nil || len(seed) != ed25519.SeedSize {

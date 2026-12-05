@@ -18,7 +18,7 @@
  * with an offline lease admits nothing.
  */
 import { createPrivateKey, createPublicKey, sign, randomBytes, createHash } from 'node:crypto';
-import { statSync, readFileSync } from 'node:fs';
+import { readSecureFileSync } from './secure-file.mjs';
 
 export class NativeError extends Error {
   constructor(code, message, diagnostics = null) { super(message); this.code = code; this.diagnostics = diagnostics; }
@@ -40,19 +40,28 @@ export function loadNativeConfig(env = process.env) {
     throw new NativeError('INVALID_CONFIG', 'OCLIV_RELAY_URL must be a bare https origin (no path, query, or credentials)');
   }
   const keyFile = required('OCLIV_AGENT_KEY_FILE', env);
-  let st;
-  try { st = statSync(keyFile); } catch { throw new NativeError('INVALID_CONFIG', `Agent key file unreadable: ${keyFile}`); }
-  if (!st.isFile() || (st.mode & 0o077) !== 0) {
-    throw new NativeError('INVALID_CONFIG', `Agent key file must have owner-only permissions (0600): ${keyFile}`);
+  let keyContent;
+  try {
+    keyContent = readSecureFileSync(keyFile, { maxBytes: 256, label: 'Agent key file' }).content;
+  } catch (err) {
+    throw new NativeError('INVALID_CONFIG', err?.message || `Agent key file unreadable: ${keyFile}`);
   }
-  const seed = Buffer.from(readFileSync(keyFile, 'utf8').trim(), 'base64');
+  const seed = Buffer.from(keyContent.trim(), 'base64');
   if (seed.length !== 32) throw new NativeError('INVALID_CONFIG', 'Agent key is corrupt (want 32-byte base64 seed)');
   // Wire key IDs carry the "key-" prefix (cli loadKey: "key-" + ID()).
-  // Accept the override with or without it, normalize to prefixed form.
+  // Always derive the canonical key ID from the loaded Ed25519 seed and
+  // reject any OCLIV_AGENT_KEY_ID override that disagrees with it.
+  const derivedKeyID = deriveKeyID(seed);
   let keyID = (env.OCLIV_AGENT_KEY_ID ?? '').trim();
   if (keyID.startsWith('key-')) keyID = keyID.slice(4);
-  if (keyID === '') keyID = deriveKeyID(seed);
-  if (!/^[0-9a-f]{16}$/.test(keyID)) throw new NativeError('INVALID_CONFIG', 'OCLIV_AGENT_KEY_ID must be 16 lowercase hex chars (optional key- prefix allowed)');
+  if (keyID === '') {
+    keyID = derivedKeyID;
+  } else {
+    if (!/^[0-9a-f]{16}$/.test(keyID)) throw new NativeError('INVALID_CONFIG', 'OCLIV_AGENT_KEY_ID must be 16 lowercase hex chars (optional key- prefix allowed)');
+    if (keyID !== derivedKeyID) {
+      throw new NativeError('INVALID_CONFIG', `OCLIV_AGENT_KEY_ID (key-${keyID}) does not match loaded agent key (key-${derivedKeyID})`);
+    }
+  }
   // Exact trusted-issuer allowlist for verification egress. The issuer named
   // by upstream metadata rarely shares the publication host (e.g. an Auth0
   // tenant); same-host issuers need no configuration, anything else must

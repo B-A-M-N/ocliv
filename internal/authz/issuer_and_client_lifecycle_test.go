@@ -279,7 +279,7 @@ func TestRefreshTokenRotation(t *testing.T) {
 	req2 := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(form.Encode()))
 	req2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	s.ServeConsent(w2, req2)
-	if w2.Code != http.StatusFound {
+	if w2.Code != http.StatusSeeOther {
 		t.Fatalf("consent: %d body=%q", w2.Code, w2.Body.String())
 	}
 	code := w2.Header().Get("Location")

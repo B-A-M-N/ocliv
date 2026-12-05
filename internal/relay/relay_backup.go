@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/B-A-M-N/ocliv/internal/apperr"
+	"github.com/B-A-M-N/ocliv/internal/authz"
 	"github.com/B-A-M-N/ocliv/internal/lease"
 	"github.com/B-A-M-N/ocliv/internal/store"
 
@@ -304,6 +305,33 @@ type authzGrantKey struct {
 // never read ACTIVE again, a rotated token_generation must never
 // step back (that would revalidate rotated-out credentials), and an
 // explicitly deleted publication must never reappear.
+type pubPolicySnapshot struct {
+	purpose       string
+	allowedScopes string
+	revision      int64
+}
+
+type enrollmentSnapshot struct {
+	state         string
+	allowedScopes string
+	revoked       bool
+}
+
+// agentCredentialSnapshot captures the restore-relevant lifecycle state of
+// one agent credential (V28, OCL-AGENT-009; OCL-R28-014). Malformed
+// expires_at stamps fail collection fail-closed: a credential whose
+// lifetime cannot be decoded is treated as unlimited authority by a
+// restore that ignores it.
+type agentCredentialSnapshot struct {
+	clientID   string
+	tenantID   string
+	routeID    string
+	ownerKeyID string
+	revoked    bool
+	expiresAt  string
+	expiresAtT time.Time
+}
+
 type revocationSet struct {
 	keys    map[string]bool // agent_keys with status='revoked'
 	tenants map[string]bool // tenants with status<>'active'
@@ -331,12 +359,21 @@ type revocationSet struct {
 	// managed grant (authz_grants.status != 'active'), or a revoked
 	// managed token jti (authz_revocations). Restoring an older database
 	// would otherwise reactivate managed OAuth clients/grants/tokens.
-	authzClients         map[string]bool        // authz_clients with revoked_at set
-	authzGrants          map[authzGrantKey]bool // authz_grants with status != 'active' (keyed by tenant/route/client tuple)
-	authzJTIs            map[string]bool        // authz_revocations jti
-	authzTrustPolicies   map[string]bool        // authz_trust_policies with revoked_at set or enabled=0
-	authzVisitorPolicies map[string]bool        // authz_visitor_policies (tenant/route) with revoked_at set or enabled=0
-	authzTablesLive      bool                   // live DB has the managed tables
+	authzClients         map[string]bool               // authz_clients with revoked_at set
+	authzGrants          map[authzGrantKey]bool        // authz_grants with status != 'active' (keyed by tenant/route/client tuple)
+	authzGrantScopes     map[authzGrantKey]string      // authz_grants.allowed_scopes for active grants (V25)
+	authzPubPolicies     map[string]pubPolicySnapshot  // authz_publication_policies keyed by tenant/route (V25)
+	authzOpaqueRevoked   map[string]bool               // authz_opaque_refresh with revoked_at set
+	authzJTIs            map[string]bool               // authz_revocations jti
+	authzTrustPolicies   map[string]bool               // authz_trust_policies with revoked_at set or enabled=0
+	authzVisitorPolicies map[string]bool               // authz_visitor_policies (tenant/route) with revoked_at set or enabled=0
+	authzEnrollments     map[string]enrollmentSnapshot // authz_enrollments lifecycle state & scopes (V27, OCL-ENR-010)
+	// Agent API credentials (V28, OCL-AGENT-009): a restore must never
+	// resurrect a revoked credential, shorten-then-re-extend a lifetime,
+	// re-broaden scopes, or reassociate a credential with another
+	// tenant/route.
+	authzAgentCredentials map[string]agentCredentialSnapshot // authz_agent_credentials lifecycle state
+	authzTablesLive       bool                               // live DB has the managed tables
 	// pubIDs is every publication route_id present. A backup row
 	// (active or tombstoned) absent from live means the publication
 	// was explicitly deleted after the snapshot — restoring would
@@ -450,6 +487,9 @@ func readRevocations(q *sql.DB) (*revocationSet, error) {
 	s.authzJTIs = map[string]bool{}
 	s.authzTrustPolicies = map[string]bool{}
 	s.authzVisitorPolicies = map[string]bool{}
+	s.authzGrantScopes = map[authzGrantKey]string{}
+	s.authzPubPolicies = map[string]pubPolicySnapshot{}
+	s.authzOpaqueRevoked = map[string]bool{}
 	var authzTable string
 	if err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_clients'`).Scan(&authzTable); err == nil && authzTable != "" {
 		s.authzTablesLive = true
@@ -472,6 +512,53 @@ func readRevocations(q *sql.DB) (*revocationSet, error) {
 		if err := grows.Err(); err != nil {
 			return nil, apperr.E(apperr.CodeStoreFault, "reading managed grant terminations", err)
 		}
+		// V25: read active grant scope ceilings if allowed_scopes column exists.
+		var hasGrantScopes int
+		if err := q.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('authz_grants') WHERE name='allowed_scopes'`).Scan(&hasGrantScopes); err == nil && hasGrantScopes > 0 {
+			srows, err := q.Query(`SELECT tenant_id, route_id, client_id, COALESCE(allowed_scopes, '') FROM authz_grants WHERE status='active'`)
+			if err != nil {
+				return nil, apperr.E(apperr.CodeStoreFault, "reading managed grant scopes", err)
+			}
+			for srows.Next() {
+				var k authzGrantKey
+				var sc string
+				if err := srows.Scan(&k.tenantID, &k.routeID, &k.clientID, &sc); err != nil {
+					srows.Close()
+					return nil, apperr.E(apperr.CodeStoreFault, "reading managed grant scopes", err)
+				}
+				s.authzGrantScopes[k] = sc
+			}
+			srows.Close()
+			if err := srows.Err(); err != nil {
+				return nil, apperr.E(apperr.CodeStoreFault, "reading managed grant scopes", err)
+			}
+		}
+	}
+	var pubPolTable string
+	if err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_publication_policies'`).Scan(&pubPolTable); err == nil && pubPolTable != "" {
+		prows, err := q.Query(`SELECT tenant_id || '/' || route_id, purpose, allowed_scopes, revision FROM authz_publication_policies`)
+		if err != nil {
+			return nil, apperr.E(apperr.CodeStoreFault, "reading publication authority policies", err)
+		}
+		for prows.Next() {
+			var key string
+			var snap pubPolicySnapshot
+			if err := prows.Scan(&key, &snap.purpose, &snap.allowedScopes, &snap.revision); err != nil {
+				prows.Close()
+				return nil, apperr.E(apperr.CodeStoreFault, "reading publication authority policies", err)
+			}
+			s.authzPubPolicies[key] = snap
+		}
+		prows.Close()
+		if err := prows.Err(); err != nil {
+			return nil, apperr.E(apperr.CodeStoreFault, "reading publication authority policies", err)
+		}
+	}
+	var opaqueTable string
+	if err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_opaque_refresh'`).Scan(&opaqueTable); err == nil && opaqueTable != "" {
+		if s.authzOpaqueRevoked, err = collectStrings(q, `SELECT token_hash FROM authz_opaque_refresh WHERE revoked_at IS NOT NULL`); err != nil {
+			return nil, apperr.E(apperr.CodeStoreFault, "reading opaque refresh revocations", err)
+		}
 	}
 	var authzRevTable string
 	if err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_revocations'`).Scan(&authzRevTable); err == nil && authzRevTable != "" {
@@ -489,6 +576,70 @@ func readRevocations(q *sql.DB) (*revocationSet, error) {
 	if err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_visitor_policies'`).Scan(&visitorPolTable); err == nil && visitorPolTable != "" {
 		if s.authzVisitorPolicies, err = collectStrings(q, `SELECT tenant_id || '/' || route_id FROM authz_visitor_policies WHERE revoked_at IS NOT NULL OR enabled=0`); err != nil {
 			return nil, apperr.E(apperr.CodeStoreFault, "reading visitor auth policy revocations", err)
+		}
+	}
+	s.authzEnrollments = map[string]enrollmentSnapshot{}
+	var enrTable string
+	if err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_enrollments'`).Scan(&enrTable); err == nil && enrTable != "" {
+		erows, err := q.Query(`SELECT id, state, COALESCE(allowed_scopes, ''), revoked_at FROM authz_enrollments`)
+		if err != nil {
+			return nil, apperr.E(apperr.CodeStoreFault, "reading enrollment lifecycle state", err)
+		}
+		for erows.Next() {
+			var id, st, sc string
+			var rev sql.NullString
+			if err := erows.Scan(&id, &st, &sc, &rev); err != nil {
+				erows.Close()
+				return nil, apperr.E(apperr.CodeStoreFault, "scanning enrollment lifecycle state", err)
+			}
+			s.authzEnrollments[id] = enrollmentSnapshot{
+				state:         st,
+				allowedScopes: sc,
+				revoked:       rev.Valid || st == authz.EnrollmentStateRevoked,
+			}
+		}
+		erows.Close()
+		if err := erows.Err(); err != nil {
+			return nil, apperr.E(apperr.CodeStoreFault, "reading enrollment lifecycle state", err)
+		}
+	}
+	// Agent API credentials (V28, OCL-AGENT-009): collect lifecycle state so
+	// restore preflight can refuse authority rollbacks.
+	s.authzAgentCredentials = map[string]agentCredentialSnapshot{}
+	var agentCredTable string
+	if err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_agent_credentials'`).Scan(&agentCredTable); err == nil && agentCredTable != "" {
+		acrows, err := q.Query(`SELECT id, client_id, tenant_id, route_id, owner_key_id, COALESCE(revoked_at, ''), COALESCE(expires_at, '') FROM authz_agent_credentials`)
+		if err != nil {
+			return nil, apperr.E(apperr.CodeStoreFault, "reading agent credential lifecycle state", err)
+		}
+		for acrows.Next() {
+			var id, clientID, tenantID, routeID, ownerKeyID, revokedStr, expiresStr string
+			if err := acrows.Scan(&id, &clientID, &tenantID, &routeID, &ownerKeyID, &revokedStr, &expiresStr); err != nil {
+				acrows.Close()
+				return nil, apperr.E(apperr.CodeStoreFault, "scanning agent credential lifecycle state", err)
+			}
+			// OCL-R28-014: parse expires_at STRICTLY. A credential whose
+			// lifetime cannot be decoded must fail the snapshot collection
+			// rather than be restored with ambiguous validity.
+			expT, perr := time.Parse(time.RFC3339Nano, expiresStr)
+			if perr != nil || expiresStr == "" {
+				acrows.Close()
+				return nil, apperr.E(apperr.CodeStoreFault,
+					fmt.Sprintf("corrupt agent credential %q in backup: expires_at %q is not RFC3339", id, expiresStr), perr)
+			}
+			s.authzAgentCredentials[id] = agentCredentialSnapshot{
+				clientID:   clientID,
+				tenantID:   tenantID,
+				routeID:    routeID,
+				ownerKeyID: ownerKeyID,
+				revoked:    revokedStr != "",
+				expiresAt:  expiresStr,
+				expiresAtT: expT,
+			}
+		}
+		acrows.Close()
+		if err := acrows.Err(); err != nil {
+			return nil, apperr.E(apperr.CodeStoreFault, "reading agent credential lifecycle state", err)
 		}
 	}
 	var pubTable string
@@ -613,6 +764,142 @@ func rollbackDiff(live, backup *revocationSet) []string {
 				missing = append(missing, "authz-visitor-policy:"+id)
 			}
 		}
+		for th := range live.authzOpaqueRevoked {
+			if !backup.authzOpaqueRevoked[th] {
+				missing = append(missing, "authz-opaque-refresh:"+th)
+			}
+		}
+		// V25 (OCL-R14-006): Refuse restoring a backup that rolls back a
+		// publication authority policy revision or re-expands its allowed scopes.
+		for key, livePol := range live.authzPubPolicies {
+			bakPol, ok := backup.authzPubPolicies[key]
+			if !ok {
+				if livePol.revision > 0 {
+					missing = append(missing, "authz-pub-policy:"+key)
+				}
+				continue
+			}
+			if bakPol.revision < livePol.revision {
+				missing = append(missing, "authz-pub-policy-revision:"+key)
+				continue
+			}
+			if sub, _ := authz.ScopeSubset(authz.ParseScopeString(bakPol.allowedScopes), authz.ParseScopeString(livePol.allowedScopes)); !sub {
+				missing = append(missing, "authz-pub-policy-scopes:"+key)
+			}
+		}
+		// V25 (OCL-R14-006): Refuse restoring a backup that re-expands an
+		// active grant's allowed_scopes (e.g. resurrecting ocliv:write).
+		for k, liveSc := range live.authzGrantScopes {
+			if bakSc, ok := backup.authzGrantScopes[k]; ok {
+				liveList := authz.ParseScopeString(liveSc)
+				if len(liveList) == 1 && liveList[0] == authz.NoGrantScopesSentinel {
+					liveList = nil
+				} else if len(liveList) == 0 {
+					liveList = authz.DefaultGrantAllowedScopes()
+				}
+				bakList := authz.ParseScopeString(bakSc)
+				if len(bakList) == 1 && bakList[0] == authz.NoGrantScopesSentinel {
+					bakList = nil
+				} else if len(bakList) == 0 {
+					bakList = authz.DefaultGrantAllowedScopes()
+				}
+				if sub, _ := authz.ScopeSubset(bakList, liveList); !sub {
+					missing = append(missing, "authz-grant-scopes:"+k.tenantID+"/"+k.routeID+"/"+k.clientID)
+				}
+			}
+		}
+		// V27 (OCL-ENR-010): Refuse restoring a backup that rolls back an
+		// enrollment lifecycle state (redeemed->open, revoked->open/claimed/redeemed,
+		// claimed->open) or re-expands an unredeemed enrollment's scope ceiling.
+		enrollmentRank := func(es enrollmentSnapshot) int {
+			if es.revoked || es.state == authz.EnrollmentStateRevoked {
+				return 3
+			}
+			switch es.state {
+			case authz.EnrollmentStateRedeemed:
+				return 2
+			case authz.EnrollmentStateClaimed:
+				return 1
+			default:
+				return 0
+			}
+		}
+		for id, liveEnr := range live.authzEnrollments {
+			liveRank := enrollmentRank(liveEnr)
+			bakEnr, ok := backup.authzEnrollments[id]
+			if !ok {
+				if liveRank > 0 {
+					missing = append(missing, "authz-enrollment-state:"+id)
+				}
+				continue
+			}
+			if enrollmentRank(bakEnr) < liveRank {
+				missing = append(missing, "authz-enrollment-state:"+id)
+				continue
+			}
+			if liveRank == 0 {
+				if sub, _ := authz.ScopeSubset(authz.ParseScopeString(bakEnr.allowedScopes), authz.ParseScopeString(liveEnr.allowedScopes)); !sub {
+					missing = append(missing, "authz-enrollment-scopes:"+id)
+				}
+			}
+		}
+		// V28 (OCL-AGENT-009): refuse restoring a backup that would
+		// resurrect a revoked agent credential or its revoked agent
+		// identity, re-extend a previously shortened lifetime, or
+		// reassociate a credential with another tenant, route, client
+		// identity, or issuing owner key (OCL-R28-014).
+		for id, liveCred := range live.authzAgentCredentials {
+			bakCred, ok := backup.authzAgentCredentials[id]
+			if !ok {
+				// Credential created after the snapshot: restoring would
+				// delete it (data loss) but create no authority; allow.
+				continue
+			}
+			if liveCred.revoked && !bakCred.revoked {
+				missing = append(missing, "authz-agent-credential-revoked:"+id)
+				continue
+			}
+			// Lifetime: the backup expiry must not be later than the live
+			// expiry (a restore may not lengthen validity).
+			if !liveCred.revoked && !bakCred.revoked && bakCred.expiresAtT.After(liveCred.expiresAtT) {
+				missing = append(missing, "authz-agent-credential-expiry:"+id)
+			}
+			// Tenant/route reassociation.
+			if bakCred.tenantID != liveCred.tenantID || bakCred.routeID != liveCred.routeID {
+				missing = append(missing, "authz-agent-credential-binding:"+id)
+			}
+			// Client/owner-key reassociation (OCL-R28-014): the same
+			// credential id must never silently change whose agent
+			// identity it authenticates or which owner key issued it
+			// between backup and live.
+			if bakCred.clientID != liveCred.clientID || bakCred.ownerKeyID != liveCred.ownerKeyID {
+				missing = append(missing, "authz-agent-credential-binding:"+id)
+			}
+		}
+		// Backup-only credentials: a row present in the snapshot but absent
+		// from the live DB would be re-created by the restore. A revoked
+		// row is a tombstone: restoring it preserves the revocation, which
+		// is exactly what the durable record should show. An ACTIVE
+		// backup-only row, though, reintroduces authority (credential +
+		// agent client + grant) that live no longer has — refuse it unless
+		// its expiry is already in the past at restore time, because an
+		// expired credential grants nothing (OCL-R28-014).
+		for id, bakCred := range backup.authzAgentCredentials {
+			if _, ok := live.authzAgentCredentials[id]; ok {
+				continue
+			}
+			if bakCred.revoked {
+				continue
+			}
+			if time.Now().UTC().Before(bakCred.expiresAtT) {
+				missing = append(missing, "authz-agent-credential-backup-only-active:"+id)
+			}
+		}
+		// An agent identity whose authority was withdrawn (revoked client
+		// or non-active grant bound to an agent_credential grant) must not
+		// be resurrected by a restore. The existing generic client/grant
+		// revocation guards above already cover rows present in live; the
+		// credential-level guard above covers credential-specific state.
 	}
 	// Deleted publications (P0-B): a backup row whose route_id is
 	// entirely absent from live was explicitly unpublished after the
@@ -956,7 +1243,41 @@ func resetRestoredAuthority(candidatePath string) error {
 			if _, err := tx.Exec(`UPDATE authz_clients SET revoked_at=? WHERE revoked_at IS NULL`, now); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(`UPDATE authz_grants SET status='revoked', updated_at=? WHERE status<>'revoked'`, now); err != nil {
+			var hasGrantScopes int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('authz_grants') WHERE name='allowed_scopes'`).Scan(&hasGrantScopes); err == nil && hasGrantScopes > 0 {
+				if _, err := tx.Exec(`UPDATE authz_grants SET status='revoked', allowed_scopes=?, updated_at=? WHERE status<>'revoked' OR allowed_scopes<>?`, authz.NoGrantScopesSentinel, now, authz.NoGrantScopesSentinel); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(`UPDATE authz_grants SET status='revoked', updated_at=? WHERE status<>'revoked'`, now); err != nil {
+					return err
+				}
+			}
+		}
+		var opaqueRefTable string
+		if err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_opaque_refresh'`).Scan(&opaqueRefTable); err == nil && opaqueRefTable != "" {
+			if _, err := tx.Exec(`UPDATE authz_opaque_refresh SET revoked_at=? WHERE revoked_at IS NULL`, now); err != nil {
+				return err
+			}
+		}
+		// Agent API credentials (V28, OCL-AGENT-009): --reset-authority
+		// invalidates them along with the rest of authentication authority.
+		var agentCredTable string
+		if err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_agent_credentials'`).Scan(&agentCredTable); err == nil && agentCredTable != "" {
+			if _, err := tx.Exec(`UPDATE authz_agent_credentials SET revoked_at=COALESCE(revoked_at, ?) WHERE revoked_at IS NULL`, now); err != nil {
+				return err
+			}
+		}
+		var pubPolTable string
+		if err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_publication_policies'`).Scan(&pubPolTable); err == nil && pubPolTable != "" {
+			// OCL-R14-006: Downgrade any privileged management publication
+			// policies back to conservative ordinary MCP defaults on
+			// --reset-authority so restored or reauthorized clients cannot
+			// inherit historical management write permissions.
+			if _, err := tx.Exec(
+				`UPDATE authz_publication_policies SET purpose='mcp', allowed_scopes='mcp:tools offline_access', revision=revision+1, updated_at=? WHERE purpose<>'mcp' OR allowed_scopes<>'mcp:tools offline_access'`,
+				now,
+			); err != nil {
 				return err
 			}
 		}
@@ -981,6 +1302,18 @@ func resetRestoredAuthority(candidatePath string) error {
 		var oidcTxTable string
 		if err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_oidc_tx'`).Scan(&oidcTxTable); err == nil && oidcTxTable != "" {
 			if _, err := tx.Exec(`UPDATE authz_oidc_tx SET consumed_at=? WHERE consumed_at IS NULL`, now); err != nil {
+				return err
+			}
+		}
+		var enrTable string
+		if err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_enrollments'`).Scan(&enrTable); err == nil && enrTable != "" {
+			if _, err := tx.Exec(`UPDATE authz_enrollments SET state=?, revoked_at=COALESCE(revoked_at, ?) WHERE state<>? OR revoked_at IS NULL`, authz.EnrollmentStateRevoked, now, authz.EnrollmentStateRevoked); err != nil {
+				return err
+			}
+		}
+		var enrCandTable string
+		if err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='authz_enrollment_candidates'`).Scan(&enrCandTable); err == nil && enrCandTable != "" {
+			if _, err := tx.Exec(`DELETE FROM authz_enrollment_candidates`); err != nil {
 				return err
 			}
 		}

@@ -18,7 +18,7 @@ Run a local web app or MCP server, publish it with `ocliv host`, and get a stabl
 
 ```sh
 # 1. On the relay host — enroll a publisher machine over SSH (no code copying):
-ocliv device add bamn@workstation --install
+ocliv device add operator@workstation --install
 
 # 2. On the publisher machine — host a local MCP server with ChatGPT trusted:
 ocliv host mcp 8765 --name tools --trust chatgpt
@@ -118,23 +118,65 @@ flowchart TB
 
 ---
 
+## Two Machine Roles (Read First)
+
+Before installing, know which role applies to the machine in front of you:
+
+- **Relay:** The Linux host (VPS or home server forwarding TCP 443) that terminates public HTTPS and OAuth 2.1. One relay serves multiple publishers and services.
+- **Publisher:** The machine running your local MCP servers or web apps. Publishers connect **outbound** to the relay over Ed25519-authenticated WSS — they never need router port forwarding or inbound firewall rules.
+- **Same machine?** Yes — a single Linux host can run both the relay (as the `ocliv` system service) and an unprivileged publisher user.
+
 ## Quick Start
 
-### 1. Install `ocliv` (Linux x86_64 / ARM64)
+Choose the starting point that matches where you are:
 
-Quick verified install from GitHub Releases (verifies the Ed25519 manifest signature against the embedded release trust root and checks SHA-256 — no Go, Git, or Docker required):
+### Path A — I'm setting up my first relay
+
+1. **Install `ocliv` (least-privilege, version-pinned):** Downloads and verifies the Ed25519 manifest signature, monotonic `release_sequence` anti-rollback, and SHA-256 **without root**, elevating via `sudo` only for the final atomic install into `/usr/local/bin` — no Go, Git, or Docker required:
 
 ```sh
-# Latest stable release (or pin with OCLIV_VERSION=v0.1.0):
-curl -fsSL https://raw.githubusercontent.com/B-A-M-N/ocliv/master/packaging/install/install-relay.sh | sudo sh
+# Inspect or pin a specific release tag (e.g. v0.1.1):
+curl -fsSL https://raw.githubusercontent.com/B-A-M-N/ocliv/v0.1.1/packaging/install/install-relay.sh -o install-relay.sh
+sh install-relay.sh --version v0.1.1 --dir /usr/local/bin
 ocliv version
 ```
+
+> **Supply-chain note:** Signature verification inside a freshly fetched bootstrap script is only as trustworthy as the channel used to fetch that script. For maximum supply-chain assurance, inspect `install-relay.sh` or verify `release-manifest.json` + `release-manifest.json.sig` directly against the offline Ed25519 trust root in `internal/installer/release-trust.json` before executing.
 
 Or download `ocliv-linux-amd64` / `ocliv-linux-arm64` directly from [GitHub Releases](https://github.com/B-A-M-N/ocliv/releases), or install from source with Go 1.26+:
 
 ```sh
 go install github.com/B-A-M-N/ocliv/cmd/ocliv@latest
 ```
+
+2. **Provision the relay** (`sudo ocliv setup` — defaults to `wildcard` mode; use `--edge single-host` for MCP-only relays without wildcard DNS).
+3. **Enroll your publisher machine** (`ocliv device add user@workstation --install`, or `ocliv device add --local` on the same host).
+4. **Publish a service** (`ocliv host mcp 8765 --name tools --trust chatgpt`).
+
+### Path B — I already have access to an Ocliv relay
+
+You do **not** need to configure DNS, ACME, or Caddy. Just install the client, enroll, and publish:
+
+```sh
+# 1. Install the signed client binary (verified against the embedded release trust root; or have the relay operator run `ocliv device add user@host --install`):
+curl -fsSL https://raw.githubusercontent.com/B-A-M-N/ocliv/v0.1.1/packaging/install/install-client.sh -o install-client.sh
+sh install-client.sh https://relay.example.com
+
+# 2. Pair with the relay (or skip if enrolled via SSH):
+ocliv pair https://relay.example.com
+
+# 3. Publish a local MCP server or web app as your ordinary user (no sudo):
+ocliv host mcp 8765 --name tools --trust chatgpt
+```
+
+### Privilege Boundaries
+
+| Operation | Privilege |
+| :--- | :--- |
+| Download & verify signed release | Ordinary user |
+| Install into `/usr/local/bin` | `sudo` only for final atomic move |
+| Provision Caddy & relay systemd unit (`ocliv setup`) | `sudo` |
+| Enroll publisher & publish services (`ocliv host`) | Ordinary user |
 
 ### 2. Provision the relay host
 
@@ -226,9 +268,32 @@ Every managed MCP route (`ocliv-managed`) runs a route-scoped OAuth 2.1 Authoriz
 
 - **Default-deny registration:** Unknown Dynamic Client Registrations land in `pending` state and cannot mint tokens until approved.
 - **Route-scoped exact-redirect trust policies:** Running `ocliv host mcp 8765 --name tools --trust chatgpt` (or `ocliv trust tools chatgpt`) persists a durable trust policy scoped strictly to that `(tenant, route)` pinning ChatGPT's exact HTTPS callback (`https://chatgpt.com/connector_platform_oauth_redirect`). Any extra, wrong, non-HTTPS, cross-route, or cross-tenant redirect URI fails closed to pending approval.
-- **Full PKCE + audit trail:** Auto-approved registrations still enforce PKCE S256, route-bound RFC 8707 resource indicators, RFC 9207 `iss` parameters on authorization responses, and emit a distinct `authz-auto-approve` audit event. Revoking a trust policy (`ocliv untrust`) immediately stops **future** automatic approvals for new registrations; previously approved clients retain access until explicitly revoked with `ocliv revoke client <CLIENT_ID>`.
+- **Full PKCE and audit trail.** Auto-approved registrations enforce PKCE S256, route-bound RFC 8707 resource indicators, and RFC 9207 `iss` parameters. They emit a distinct `authz-auto-approve` audit event. Revoking a trust policy stops new approvals under that policy and invalidates grants derived from it.
+
+For private MCP access, `ocliv connect tools` creates a single-use enrollment URL for one client connection. Treat that URL as sensitive. Use `ocliv connect list tools` to inspect connections, `ocliv connect reauthorize tools CONNECTION_ID` to replace an authorization, and `ocliv connect revoke tools CONNECTION_ID` to retire it. Each client can use its own enrollment on the same publication.
 
 See [docs/MCP-HOSTING.md](docs/MCP-HOSTING.md) for stdio bridging, upstream OAuth, and client integration details.
+
+---
+
+## Agent API Keys
+
+Private connections use interactive OAuth. For autonomous agents that cannot run a browser, issue an **Agent API key**:
+
+```sh
+ocliv connect agent create tools --label my-agent    # one-time key display
+ocliv connect agent list tools
+ocliv connect agent status tools ak_...
+ocliv connect agent rotate tools ak_...              # previous key dies immediately
+ocliv connect agent revoke tools ak_...              # access denied at once
+```
+
+| Connection type | Auth | Endpoint |
+| --- | --- | --- |
+| Private connection URL | Interactive OAuth | Single-use enrollment URL |
+| Agent API key | Noninteractive `Authorization: Bearer ocliv_ak_...` | Canonical MCP endpoint (`.../r/<route>/mcp`) |
+
+An agent key is **not** a provider inference key, **not** a publisher enrollment key, and **not** an Ocliv admin credential — it only authenticates one agent to one service route with tool-call scopes, and the raw key is displayed exactly once.
 
 ---
 
@@ -238,6 +303,8 @@ See [docs/MCP-HOSTING.md](docs/MCP-HOSTING.md) for stdio bridging, upstream OAut
 - **Fail-closed authority & crypto boundaries:** Private keys and env files are loaded via single-FD `O_NOFOLLOW` with regular-file, `0600`, and owner checks. Body-bearing management mutations require negotiated `mgmt_body_sig_v2`.
 - **Forward-only state & rollback-guarded restore:** Schema migrations are strictly forward-only. Offline backups (`VACUUM INTO`) verify checksums and refuse restores that would resurrect revoked keys, leases, publications, OAuth grants, or trust policies unless `--reset-authority` is explicitly passed.
 - **Signed release trust root:** Release manifests are verified against an embedded Ed25519 trust root with SHA-256 artifact digests and anti-rollback sequence numbers.
+
+Authority invalidation denies fresh requests and interrupts affected active exchanges, including quiet streaming responses and managed WebSockets. Independently authorized exchanges remain active. Bytes already admitted to the transport may still be in flight when invalidation commits.
 
 See [docs/SECURITY.md](docs/SECURITY.md) for the complete threat model and invariants.
 
@@ -256,7 +323,7 @@ See [docs/SETUP.md](docs/SETUP.md), [docs/HOME-HOST.md](docs/HOME-HOST.md), [doc
 
 ## Project Status
 
-**Active development.** Core relay, publisher, managed OAuth, route-scoped trust policies, persistent hosting, revocation, backup/restore, and signed release infrastructure are implemented and tested. Production promotion, live staging qualification, and external interoperability gates are tracked independently by exact commit SHA in [docs/qualification/CURRENT.md](docs/qualification/CURRENT.md).
+**Active development.** The signed release 1017 candidate uses schema V29. Its isolated tests covered mixed publishers at sequences 1015, 1016 and 1017, managed OAuth and agent access, WebSocket invalidation, and Control Center recovery. Verify the signed bundle and follow the forward-only migration procedure before considering a deployment. Official ChatGPT and Gemini interoperability and independent off-LAN acceptance are separate checks.
 
 ---
 

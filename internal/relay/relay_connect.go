@@ -67,6 +67,10 @@ func (s *Server) relayCapabilities() []string {
 	caps := []string{
 		protocol.CapabilityPersistentNamedLeases,
 		protocol.CapabilityMgmtBodySignatureV2,
+		protocol.CapabilityEscapedPathV1,
+		protocol.CapabilityMultiValueHeadersV1,
+		protocol.CapabilityTrailersV1,
+		protocol.CapabilityRequestTrailersV1,
 	}
 	switch s.edgeMode {
 	case "wildcard", "tunnel":
@@ -89,15 +93,16 @@ const maxIntentTTLSeconds = 10 * 365 * 24 * 60 * 60
 // The signature binds identity to relay origin, version, and lease intent
 // (B06); neither visitor nor agent can widen it after signing (D07).
 type LeaseIntent struct {
-	Port       int    `json:"port"`
-	Name       string `json:"name,omitempty"`
-	Public     bool   `json:"public"`
-	AccessMode string `json:"access_mode,omitempty"` // explicit policy; "" = protected/public from Public
-	Ready      bool   `json:"ready"`
-	LeaseID    string `json:"lease_id,omitempty"`    // resume attempt
-	TTLSeconds int64  `json:"ttl_seconds,omitempty"` // requested lease lifetime; 0 = until close
-	Persistent bool   `json:"persistent,omitempty"`  // persistent hosted service (survives restart/reboot/>90s outage)
-	Version    string `json:"version"`               // handshake protocol version, must match
+	Port         int      `json:"port"`
+	Name         string   `json:"name,omitempty"`
+	Public       bool     `json:"public"`
+	AccessMode   string   `json:"access_mode,omitempty"` // explicit policy; "" = protected/public from Public
+	Ready        bool     `json:"ready"`
+	LeaseID      string   `json:"lease_id,omitempty"`     // resume attempt
+	TTLSeconds   int64    `json:"ttl_seconds,omitempty"`  // requested lease lifetime; 0 = until close
+	Persistent   bool     `json:"persistent,omitempty"`   // persistent hosted service (survives restart/reboot/>90s outage)
+	Version      string   `json:"version"`                // handshake protocol version, must match
+	Capabilities []string `json:"capabilities,omitempty"` // publisher-supported transport capabilities (OCL-R13-004)
 }
 
 // handleChallenge mints a one-time nonce for an enrolled key.
@@ -126,7 +131,7 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nonceB64 := base64.StdEncoding.EncodeToString(ch.Nonce)
-	if !s.nonces.reserve(nonceB64, ch.ExpiresAt) {
+	if !s.nonces.reserve(nonceB64, req.KeyID, tenant, ch.ExpiresAt) {
 		s.db.Audit("agent", tenant, "", "challenge", "denied", "nonce table full")
 		http.Error(w, "busy, try again", http.StatusTooManyRequests)
 		return
@@ -152,10 +157,9 @@ func (s *Server) lookupKey(keyID string) (ed25519.PublicKey, string, string, err
 	return ed25519.PublicKey(pub), tenant, status, nil
 }
 
-// identityAdmitted is the single operator-identity gate (P0-A): the key
-// must be active and its tenant must not be suspended. Every agent
-// attach path (challenge, connect, management auth, allocate/resume)
-// enforces it; storage failures fail closed.
+// identityAdmitted is the single operator-identity gate (P0-A, OCL-SEC-004):
+// both the agent key and its tenant must be affirmatively "active". Unknown,
+// suspended, or malformed states fail closed.
 func (s *Server) identityAdmitted(tenantID, keyStatus string) bool {
 	if keyStatus != "active" || tenantID == "" {
 		return false
@@ -165,29 +169,30 @@ func (s *Server) identityAdmitted(tenantID, keyStatus string) bool {
 	if err != nil {
 		return false
 	}
-	return tst != "suspended"
+	return tst == "active"
 }
 
 // attachedMsg confirms session establishment before yamux starts.
 // ShareURL carries the initial single-redeem share link to the owning agent
 // only; it is never logged or exposed elsewhere.
 type attachedMsg struct {
-	Type       string `json:"type"`
-	SessionID  string `json:"session_id"`
-	LeaseID    string `json:"lease_id"`
-	Hostname   string `json:"hostname"`
-	Generation uint64 `json:"generation"`
-	AccessMode string `json:"access_mode"`
-	URL        string `json:"url"`
-	ExpiresAt  string `json:"expires_at,omitempty"`
-	ShareURL   string `json:"share_url,omitempty"`
+	Type         string   `json:"type"`
+	SessionID    string   `json:"session_id"`
+	LeaseID      string   `json:"lease_id"`
+	Hostname     string   `json:"hostname"`
+	Generation   uint64   `json:"generation"`
+	AccessMode   string   `json:"access_mode"`
+	URL          string   `json:"url"`
+	ExpiresAt    string   `json:"expires_at,omitempty"`
+	ShareURL     string   `json:"share_url,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // handleConnect validates the handshake, attaches the lease, then bridges
 // the connection to yamux. Browser-originated handshakes are rejected: no
 // cookie auth is accepted for agents (spec 3.2).
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
-	if r.TLS == nil && !isLoopback(r.RemoteAddr) {
+	if r.TLS == nil && !isTrustedEdgeRequest(r) {
 		http.Error(w, "agent endpoint requires TLS", http.StatusForbidden)
 		return
 	}
@@ -243,17 +248,20 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad handshake nonce", http.StatusUnauthorized)
 		return
 	}
-	// Consume the nonce exactly once (B07: replay rejected).
-	exp, ok := s.nonces.consume(nonceB64)
-	if !ok || time.Now().After(exp) {
-		s.db.Audit("agent", "", "", "handshake", "denied", "stale or replayed nonce")
-		http.Error(w, "stale or replayed handshake", http.StatusUnauthorized)
-		return
-	}
+	// Verify identity, challenge binding, and Ed25519 signature BEFORE
+	// atomically consuming the challenge (OCL-SEC-003). This prevents an
+	// attacker or another agent with an invalid signature from burning a
+	// legitimate agent's live challenge while preserving strict single-use
+	// atomic consumption under concurrent valid replays (B07).
 	pub, tenant, status, err := s.lookupKey(keyID)
 	if err != nil || !s.identityAdmitted(tenant, status) {
 		s.db.Audit("agent", tenant, "", "handshake", "denied", "unknown, revoked, or suspended key")
 		http.Error(w, "unknown, revoked, or suspended agent key", http.StatusUnauthorized)
+		return
+	}
+	if _, ok := s.nonces.peek(nonceB64, keyID, tenant); !ok {
+		s.db.Audit("agent", tenant, "", "handshake", "denied", "stale, replayed, or mismatched nonce")
+		http.Error(w, "stale or replayed handshake", http.StatusUnauthorized)
 		return
 	}
 	origin := "https://" + s.relayHost
@@ -261,6 +269,13 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if err := identity.Verify(pub, nonce, shortKeyID(keyID), origin, protocol.Version, ts, leaseIntentStr, sig); err != nil {
 		s.db.Audit("agent", tenant, "", "handshake", "denied", "bad signature")
 		http.Error(w, "handshake signature invalid", http.StatusUnauthorized)
+		return
+	}
+	// Atomically consume the verified challenge exactly once (B07).
+	exp, ok := s.nonces.consume(nonceB64, keyID, tenant)
+	if !ok || time.Now().After(exp) {
+		s.db.Audit("agent", tenant, "", "handshake", "denied", "stale or replayed nonce")
+		http.Error(w, "stale or replayed handshake", http.StatusUnauthorized)
 		return
 	}
 	// Acquire a global session slot before the WebSocket upgrade so that
@@ -296,6 +311,19 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		s.db.Audit("agent", tenant, "", "attach", "denied", denyCode)
 		return
 	}
+	// OCL-R14-008: Symmetric capability negotiation — echo the intersection of
+	// relay and publisher capabilities back to the publisher in attachedMsg.
+	relayCaps := map[string]bool{}
+	for _, c := range s.relayCapabilities() {
+		relayCaps[c] = true
+	}
+	var negotiated []string
+	for _, c := range intent.Capabilities {
+		if relayCaps[c] {
+			negotiated = append(negotiated, c)
+		}
+	}
+	attached.Capabilities = negotiated
 	raw, _ := json.Marshal(attached)
 	if err := transport.WriteControl(ctx, conn, raw); err != nil {
 		if _, merr := s.markReconnecting(ls.ID, ls.Generation); merr != nil {
@@ -305,7 +333,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// registerSession blocks until the publisher connection ends.
-	s.registerSession(ctx, conn, ls, tenant, keyID, attached.AccessMode)
+	s.registerSession(ctx, conn, ls, tenant, keyID, attached.AccessMode, intent.Capabilities)
 }
 
 // shortKeyID derives the identity key id from the stored key row id.

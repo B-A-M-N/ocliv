@@ -31,14 +31,21 @@ var WSMaxLifetime = limits.WSMaxLifetime
 // local 101 with a matching accept value, then bridges bytes both ways.
 func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, stream net.Conn, reqID string, t *routeTarget, sess *Session) {
 	_ = reqID
+	tunnel := asExchangeStream(stream)
+	stream = tunnel
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stopTunnel := context.AfterFunc(ctx, tunnel.interrupt)
+	defer stopTunnel()
+	go s.watchExchangeLease(ctx, t, cancel)
 	clientKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
 	if clientKey == "" || !validWSVersion(r.Header.Get("Sec-WebSocket-Version")) {
-		_ = sendAbort(stream, "bad_request", "invalid websocket handshake")
+		boundedAbort(stream, "bad_request", "invalid websocket handshake")
 		http.Error(w, "invalid websocket handshake", http.StatusBadRequest)
 		return
 	}
 	if _, err := base64.StdEncoding.DecodeString(clientKey); err != nil {
-		_ = sendAbort(stream, "bad_request", "invalid websocket key")
+		boundedAbort(stream, "bad_request", "invalid websocket key")
 		http.Error(w, "invalid websocket handshake", http.StatusBadRequest)
 		return
 	}
@@ -61,7 +68,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, stream n
 		return
 	}
 	if ua.Accept != expected {
-		_ = sendAbort(stream, "bad_request", "websocket accept mismatch")
+		boundedAbort(stream, "bad_request", "websocket accept mismatch")
 		http.Error(w, "websocket accept mismatch", http.StatusBadGateway)
 		return
 	}
@@ -73,32 +80,37 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, stream n
 			continue
 		}
 		if !wsSubprotocolOffered(r.Header.Get("Sec-WebSocket-Protocol"), v) {
-			_ = sendAbort(stream, "bad_request", "websocket subprotocol not offered")
+			boundedAbort(stream, "bad_request", "websocket subprotocol not offered")
 			http.Error(w, "websocket subprotocol mismatch", http.StatusBadGateway)
 			return
 		}
 	}
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		_ = sendAbort(stream, "internal", "hijack unsupported")
-		http.Error(w, "websocket not supported here", http.StatusInternalServerError)
+	if !tunnel.admit(ctx) {
+		http.Error(w, "exchange cancelled", http.StatusUnauthorized)
 		return
 	}
-	pubConn, bufrw, err := hj.Hijack()
+	conn, bufrw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
-		_ = sendAbort(stream, "internal", "hijack failed")
+		boundedAbort(stream, "internal", "hijack failed")
 		http.Error(w, "websocket not supported here", http.StatusInternalServerError)
 		return
 	}
+	pubConn := asExchangeStream(conn)
 	defer pubConn.Close()
+	stopPublic := context.AfterFunc(ctx, pubConn.interrupt)
+	defer stopPublic()
+	lifetime := time.AfterFunc(WSMaxLifetime, cancel)
+	defer lifetime.Stop()
 	// Forward bytes the server buffered past the handshake (a client
 	// may pipeline frames immediately after its GET): the hijacked
 	// bufrw owns those bytes and reading the raw conn would lose
 	// them, corrupting the stream start.
 	if err := drainHijackedBytes(bufrw, func(p []byte) error {
+		if !tunnel.admit(ctx) {
+			return context.Canceled
+		}
 		return protocol.WriteFrame(stream, protocol.FUpgradeBytes, p)
 	}); err != nil {
-		_ = sendAbort(stream, "cancelled", "visitor went away")
 		return
 	}
 	// Complete the public 101 (E10): only now, after auth + local 101.
@@ -112,30 +124,18 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, stream n
 		}
 	}
 	hdr.WriteString("\r\n")
-	if _, err := io.WriteString(pubConn, hdr.String()); err != nil {
-		_ = sendAbort(stream, "cancelled", "visitor went away")
+	if !tunnel.admit(ctx) {
 		return
 	}
+	_ = pubConn.SetWriteDeadline(time.Now().Add(limits.FirstByteTimeout))
+	if _, err := io.WriteString(pubConn, hdr.String()); err != nil {
+		return
+	}
+	_ = pubConn.SetWriteDeadline(time.Time{})
 	metrics.Global.WSActive.Add(1)
 	defer metrics.Global.WSActive.Add(-1)
 	defer metrics.Global.WSClosed.Add(1)
 
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	// Max-lifetime enforcement needs its own timer: per-loop read/write
-	// deadlines clobber any absolute conn deadline (G04).
-	lifetime := time.AfterFunc(WSMaxLifetime, func() {
-		_ = pubConn.SetDeadline(time.Now())
-		_ = setStreamDeadline(stream, time.Millisecond)
-		cancel()
-	})
-	defer lifetime.Stop()
-	go func() {
-		<-ctx.Done()
-		_ = sendAbort(stream, "cancelled", "visitor went away")
-		_ = pubConn.SetDeadline(time.Now())
-		_ = setStreamDeadline(stream, time.Millisecond)
-	}()
 	// Public -> agent: frame raw bytes as UPGRADE_BYTES (bounded 64 KiB).
 	// Both directions abort when the lease TTL lapses (R4).
 	go func() {
@@ -148,6 +148,9 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, stream n
 			_ = pubConn.SetReadDeadline(time.Now().Add(limits.WSIdleTimeout))
 			n, err := pubConn.Read(buf)
 			if n > 0 {
+				if !tunnel.admit(ctx) {
+					return
+				}
 				metrics.Global.BytesUp.Add(uint64(n))
 				if werr := protocol.WriteFrame(stream, protocol.FUpgradeBytes, buf[:n]); werr != nil {
 					return
@@ -164,7 +167,7 @@ func (s *Server) serveWebSocket(w http.ResponseWriter, r *http.Request, stream n
 			return
 		}
 		ft, data, err := protocol.ReadFrame(stream)
-		if err != nil {
+		if err != nil || !tunnel.admit(ctx) {
 			return
 		}
 		switch ft {

@@ -16,6 +16,7 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/apperr"
 	"github.com/B-A-M-N/ocliv/internal/lease"
 	"github.com/B-A-M-N/ocliv/internal/metrics"
+	"github.com/B-A-M-N/ocliv/internal/protocol"
 )
 
 // allocateOrResume creates a new lease or resumes a valid one (F04, F05).
@@ -67,7 +68,7 @@ func (s *Server) allocateOrResume(tenantID, keyID string, intent LeaseIntent) (*
 
 func (s *Server) attachedFor(ls *lease.Lease) attachedMsg {
 	msg := attachedMsg{
-		Type: "attached", SessionID: "sess-" + ls.ID + "-g" + itoa(ls.Generation),
+		Type: "attached", SessionID: protocol.SessionID(ls.ID, ls.Generation),
 		LeaseID: ls.ID, Hostname: ls.Hostname, Generation: ls.Generation,
 		AccessMode: ls.AccessMode,
 		URL:        "https://" + ls.Hostname,

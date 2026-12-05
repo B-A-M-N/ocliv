@@ -21,7 +21,8 @@ case "$OUT" in
 esac
 
 python3 - "$RELEASE" <<'EOF'
-import datetime, json, os, re, subprocess, sys
+import datetime, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 release = sys.argv[1] == "1"
@@ -84,9 +85,24 @@ if mcp is not None:
             elif not url.startswith("https://"):
                 fail("mcp.json: url must use https, got %r" % url)
             elif release:
-                host = (urlsplit(url).hostname or "").lower()
-                if host == "pop-os.tail8d285a.ts.net":
-                    fail("mcp.json: retired Ocliv Funnel host is offline; release URL must use a currently qualified public endpoint")
+                def canonical_host(value):
+                    return value.strip().lower().removesuffix(".")
+
+                target = urlsplit(url)
+                host = canonical_host(target.hostname or "")
+                if not host or target.username is not None or target.password is not None:
+                    fail("mcp.json: release URL must have a hostname and must not include userinfo")
+                retired_digest = Path("../../internal/cli/retired_relay_sha256.txt").read_text().strip()
+                if not re.fullmatch(r"[0-9a-f]{64}", retired_digest):
+                    fail("mcp.json: invalid built-in retired relay fingerprint")
+                config = os.environ.get("OCLIV_RETIRED_RELAY_HOSTS", "").strip()
+                retired = {canonical_host(item) for item in config.split(",")} if config else set()
+                dns_label = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+                if any(len(name) > 253 or any(not dns_label.fullmatch(label) for label in name.split("."))
+                       for name in retired):
+                    fail("OCLIV_RETIRED_RELAY_HOSTS requires a comma-separated list of DNS hostnames")
+                if host in retired or hashlib.sha256(host.encode()).hexdigest() == retired_digest:
+                    fail("mcp.json: refusing retired relay hostname")
                 if not re.match(r"^https://[^/]+/r/[^/]+/mcp$", url):
                     fail("mcp.json: OCLIV_QUALIFIED_MCP_URL must be an exact HTTPS /r/<route-id>/mcp endpoint")
                 receipt_path = os.environ.get("OCLIV_MCP_QUALIFICATION_RECEIPT", "")

@@ -106,9 +106,20 @@ func SetSessionCookie(w http.ResponseWriter, sessionID string) {
 	})
 }
 
-// ClearSessionCookie removes the visitor session cookie.
+// ClearSessionCookie removes the visitor session cookie while preserving the
+// exact __Host- security attributes (Secure, HttpOnly, Path=/, SameSite=Lax)
+// so browsers enforcing cookie-prefix rules accept the deletion (OCL-SEC-012).
 func ClearSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{Name: CookieName, Value: "", Path: "/", MaxAge: -1})
+	http.SetCookie(w, &http.Cookie{
+		Name:     CookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+	})
 }
 
 // SessionVerifier derives the stored verifier for a cookie session id using

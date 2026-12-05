@@ -37,9 +37,9 @@ func TestPlanBootstrapCoversFullCleanHostArtifactSet(t *testing.T) {
 		"create data directory",
 		"install relay environment",
 		"install Caddyfile",
-		"activate and reload Caddy",
 		"install systemd unit",
 		"enable and start relay",
+		"activate and reload Caddy",
 		"install and enable dynv6 refresh timer",
 	}
 	if len(steps) != len(want) {

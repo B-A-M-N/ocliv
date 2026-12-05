@@ -12,8 +12,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 )
 
 var validServiceNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,47}$`)
@@ -72,21 +73,77 @@ type VerificationEvidence struct {
 	FailureReason   string `json:"failure_reason,omitempty"`
 }
 
-// ReconcileStatus tracks durable recovery attempts, bounded backoff, and
-// terminal revocation/auth fences for a managed service.
+// RebindPhase represents the explicit durable lifecycle phase of a service
+// configuration rebind or startup operation (OCL-R6-004). Transition decisions
+// MUST read Phase rather than diagnostic LastErrorCode strings.
+type RebindPhase string
+
+const (
+	RebindPhasePending        RebindPhase = "PENDING"
+	RebindPhaseApplying       RebindPhase = "APPLYING"
+	RebindPhaseAwaitingProof  RebindPhase = "AWAITING_PROOF"
+	RebindPhaseVerified       RebindPhase = "VERIFIED"
+	RebindPhaseRecoveryNeeded RebindPhase = "RECOVERY_NEEDED"
+)
+
+// RecoveryDisposition separates evidence-recovery inspection from authorized
+// re-execution so expired proof deadlines or uncertain APPLYING outcomes never
+// automatically trigger blind restart loops (OCL-R10-001, OCL-R10-003).
+type RecoveryDisposition string
+
+const (
+	RecoveryInspectOnly RecoveryDisposition = "INSPECT_ONLY"
+	RecoveryResume      RecoveryDisposition = "RESUME_EXECUTION"
+	RecoveryReexecute   RecoveryDisposition = "REEXECUTE_AUTHORIZED"
+	RecoveryManual      RecoveryDisposition = "MANUAL_INTERVENTION"
+)
+
+// ExecutionStepState records independent progress of managed backend and
+// publisher execution steps within one lifecycle operation (OCL-R10-004).
+type ExecutionStepState string
+
+const (
+	StepNotRequired ExecutionStepState = "NOT_REQUIRED"
+	StepPending     ExecutionStepState = "PENDING"
+	StepSubmitted   ExecutionStepState = "SUBMITTED"
+	StepVerified    ExecutionStepState = "VERIFIED"
+	StepUncertain   ExecutionStepState = "UNCERTAIN"
+)
+
+// ReconcileStatus tracks durable operation ownership, step progress, bounded
+// backoff, and terminal revocation/auth fences for a managed service.
 type ReconcileStatus struct {
-	ObservedGeneration    int64  `json:"observed_generation,omitempty"`
-	LastGoodGeneration    int64  `json:"last_good_generation,omitempty"`
-	Attempt               uint32 `json:"attempt,omitempty"`
-	NextRetryAt           string `json:"next_retry_at,omitempty"`
-	LastTransitionAt      string `json:"last_transition_at,omitempty"`
-	FailureLayer          string `json:"failure_layer,omitempty"`        // backend | agent | lease | publication | authorization | edge | client
-	ErrorClassification   string `json:"error_classification,omitempty"` // retryable | terminal
-	LastErrorCode         string `json:"last_error_code,omitempty"`
-	LastErrorDetail       string `json:"last_error_detail,omitempty"`
-	LastConfirmedStage    string `json:"last_confirmed_stage,omitempty"`
-	LastVerifiedPublicURL string `json:"last_verified_public_url,omitempty"`
-	Terminal              bool   `json:"terminal,omitempty"`
+	OperationID                   string              `json:"operation_id,omitempty"`
+	OperationKind                 string              `json:"operation_kind,omitempty"`
+	SupersededOperationID         string              `json:"superseded_operation_id,omitempty"`
+	SupersededReason              string              `json:"superseded_reason,omitempty"`
+	Phase                         RebindPhase         `json:"phase,omitempty"`
+	Disposition                   RecoveryDisposition `json:"disposition,omitempty"`
+	BackendStep                   ExecutionStepState  `json:"backend_step,omitempty"`
+	PublisherStep                 ExecutionStepState  `json:"publisher_step,omitempty"`
+	ObservedGeneration            int64               `json:"observed_generation,omitempty"`
+	LastGoodGeneration            int64               `json:"last_good_generation,omitempty"`
+	PendingRebindGeneration       int64               `json:"pending_rebind_generation,omitempty"`
+	PreviousPublisherPID          int                 `json:"previous_publisher_pid,omitempty"`
+	PreviousPublisherInvocationID string              `json:"previous_publisher_invocation_id,omitempty"`
+	PreviousPublisherJob          string              `json:"previous_publisher_job,omitempty"`
+	PreviousBackendPID            int                 `json:"previous_backend_pid,omitempty"`
+	PreviousBackendInvocationID   string              `json:"previous_backend_invocation_id,omitempty"`
+	PreviousBackendJob            string              `json:"previous_backend_job,omitempty"`
+	IntendedKeyID                 string              `json:"intended_key_id,omitempty"`
+	RequiresBackendRestart        bool                `json:"requires_backend_restart,omitempty"`
+	ExecutionStartedAt            string              `json:"execution_started_at,omitempty"`
+	ProofDeadline                 string              `json:"proof_deadline,omitempty"`
+	Attempt                       uint32              `json:"attempt,omitempty"`
+	NextRetryAt                   string              `json:"next_retry_at,omitempty"`
+	LastTransitionAt              string              `json:"last_transition_at,omitempty"`
+	FailureLayer                  string              `json:"failure_layer,omitempty"`        // backend | agent | lease | publication | authorization | edge | client
+	ErrorClassification           string              `json:"error_classification,omitempty"` // retryable | terminal
+	LastErrorCode                 string              `json:"last_error_code,omitempty"`
+	LastErrorDetail               string              `json:"last_error_detail,omitempty"`
+	LastConfirmedStage            string              `json:"last_confirmed_stage,omitempty"`
+	LastVerifiedPublicURL         string              `json:"last_verified_public_url,omitempty"`
+	Terminal                      bool                `json:"terminal,omitempty"`
 }
 
 // GoogleCutoverRecord tracks crash-recoverable two-identity client replacement.
@@ -215,19 +272,7 @@ func OpenServiceStore(dir string) *ServiceStore {
 }
 
 func (s *ServiceStore) withLock(fn func() error) error {
-	if err := os.MkdirAll(filepath.Dir(s.lockPath), 0o700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return fn()
+	return secfile.WithFileLock(s.lockPath, fn)
 }
 
 func (s *ServiceStore) loadMap() (map[string]ServiceRecord, error) {
@@ -441,14 +486,35 @@ func (s *ServiceStore) UpdateCAS(name string, expectedRev int64, fn func(*Servic
 }
 
 func (s *ServiceStore) Delete(name string) (bool, error) {
+	return s.DeleteCAS(name, 0, "")
+}
+
+// DeleteCAS conditionally deletes a service record only when its Revision (if
+// expectedRev > 0) and immutable Identity.ServiceID (if expectedServiceID != "")
+// match, preventing a stale removal from deleting a replacement service that
+// reused the same name (OCL-R8-004).
+func (s *ServiceStore) DeleteCAS(name string, expectedRev int64, expectedServiceID string) (bool, error) {
 	var deleted bool
 	err := s.withLock(func() error {
 		m, err := s.loadMap()
 		if err != nil {
 			return err
 		}
-		if _, ok := m[name]; !ok {
+		cur, ok := m[name]
+		if !ok {
 			return nil
+		}
+		if expectedRev > 0 && cur.Revision != expectedRev {
+			return fmt.Errorf("concurrent modification on service %q during delete (revision %d != %d)", name, cur.Revision, expectedRev)
+		}
+		if expectedServiceID != "" {
+			curID := ""
+			if cur.Identity != nil {
+				curID = cur.Identity.ServiceID
+			}
+			if curID != expectedServiceID {
+				return fmt.Errorf("immutable service identity mismatch on %q during delete (%q != %q)", name, curID, expectedServiceID)
+			}
 		}
 		delete(m, name)
 		deleted = true

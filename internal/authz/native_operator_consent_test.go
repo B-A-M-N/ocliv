@@ -52,7 +52,7 @@ func TestNativeOperatorTransactionBoundAuthorizationE2E(t *testing.T) {
 	sum := sha256.Sum256([]byte(verifier))
 	challengeS256 := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	startAuthorize := func(state string) string {
+	startAuthorize := func(state string) (string, []*http.Cookie) {
 		q := url.Values{
 			"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {preset.RedirectURIs[0]},
 			"code_challenge": {challengeS256}, "code_challenge_method": {"S256"},
@@ -67,11 +67,11 @@ func TestNativeOperatorTransactionBoundAuthorizationE2E(t *testing.T) {
 		if len(m) != 2 {
 			t.Fatalf("missing challenge in consent HTML")
 		}
-		return m[1]
+		return m[1], rec.Result().Cookies()
 	}
 
 	// 1. Start transaction #1 (will be denied by operator).
-	denyChallenge := startAuthorize("st-deny")
+	denyChallenge, denyCookies := startAuthorize("st-deny")
 	stRec := httptest.NewRecorder()
 	srv.ServeConsentStatus(stRec, httptest.NewRequest(http.MethodGet, srv.IssuerURL+"/consent/status?challenge="+denyChallenge, nil))
 	if stRec.Code != http.StatusOK || !strings.Contains(stRec.Body.String(), `"pending"`) {
@@ -104,9 +104,12 @@ func TestNativeOperatorTransactionBoundAuthorizationE2E(t *testing.T) {
 	denyForm := strings.NewReader("challenge=" + denyChallenge)
 	denyReq := httptest.NewRequest(http.MethodPost, srv.IssuerURL+"/consent/complete", denyForm)
 	denyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, ck := range denyCookies {
+		denyReq.AddCookie(ck)
+	}
 	denyComplete := httptest.NewRecorder()
 	srv.ServeConsentComplete(denyComplete, denyReq)
-	if denyComplete.Code != http.StatusFound || !strings.Contains(denyComplete.Header().Get("Location"), "error=access_denied") {
+	if denyComplete.Code != http.StatusSeeOther || !strings.Contains(denyComplete.Header().Get("Location"), "error=access_denied") {
 		t.Fatalf("expected access_denied redirect, got %d loc=%q", denyComplete.Code, denyComplete.Header().Get("Location"))
 	}
 	if g, _ := st.GetGrant(clientID, "tenant-native", "route-native"); g.Status != GrantPending {
@@ -114,7 +117,7 @@ func TestNativeOperatorTransactionBoundAuthorizationE2E(t *testing.T) {
 	}
 
 	// 2. Start transaction #2 (approved by operator without copying any pairing secret).
-	okChallenge := startAuthorize("st-approve")
+	okChallenge, okCookies := startAuthorize("st-approve")
 	pending, err := st.ListPendingConsents("tenant-native", "route-native")
 	if err != nil || len(pending) != 1 || pending[0].Challenge != okChallenge {
 		t.Fatalf("ListPendingConsents = %+v err=%v", pending, err)
@@ -139,10 +142,13 @@ func TestNativeOperatorTransactionBoundAuthorizationE2E(t *testing.T) {
 	// Browser completes transaction -> receives code + state + iss.
 	okReq := httptest.NewRequest(http.MethodPost, srv.IssuerURL+"/consent/complete", strings.NewReader("challenge="+okChallenge))
 	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, ck := range okCookies {
+		okReq.AddCookie(ck)
+	}
 	okRec := httptest.NewRecorder()
 	srv.ServeConsentComplete(okRec, okReq)
-	if okRec.Code != http.StatusFound {
-		t.Fatalf("expected 302 redirect with code, got %d body=%s", okRec.Code, okRec.Body.String())
+	if okRec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect with code, got %d body=%s", okRec.Code, okRec.Body.String())
 	}
 	okLoc, _ := url.Parse(okRec.Header().Get("Location"))
 	authCode := okLoc.Query().Get("code")

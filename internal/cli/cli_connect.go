@@ -25,27 +25,39 @@ func cmdConnect(argv []string) int {
 
 func cmdConnectWithOps(argv []string, ops serviceOps, hc *http.Client) int {
 	if len(argv) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ocliv connect google SERVICE ... | ocliv connect status google SERVICE | ocliv connect revoke google SERVICE")
+		fmt.Fprintln(os.Stderr, "usage: ocliv connect SERVICE [--label LABEL] [--ttl SECONDS] [--scope SCOPES] [--json] | ocliv connect list SERVICE | ocliv connect status SERVICE ID | ocliv connect revoke SERVICE ID | ocliv connect google SERVICE ...")
+		fmt.Fprintln(os.Stderr, "       ocliv connect agent create SERVICE [--label LABEL] [--ttl SECONDS] [--days N] [--profile PROFILE] [--json]   issue a noninteractive Agent API key")
+		fmt.Fprintln(os.Stderr, "       ocliv connect agent list SERVICE [--profile PROFILE] [--json]                                              list agent credentials")
+		fmt.Fprintln(os.Stderr, "       ocliv connect agent status SERVICE CREDENTIAL_ID [--profile PROFILE] [--json]                              inspect one agent credential")
+		fmt.Fprintln(os.Stderr, "       ocliv connect agent rotate SERVICE CREDENTIAL_ID [--ttl SECONDS] [--profile PROFILE] [--json]              replace one agent credential's key")
+		fmt.Fprintln(os.Stderr, "       ocliv connect agent revoke SERVICE CREDENTIAL_ID [--profile PROFILE] [--json]                              revoke one agent credential")
 		return apperr.ExitCLIValidation
 	}
 	switch argv[0] {
 	case "google":
 		return cmdConnectGoogle(argv[1:], ops, hc)
+	case "list":
+		return cmdConnectPrivateList(argv[1:], ops)
 	case "status":
-		if len(argv) < 3 || argv[1] != "google" {
-			fmt.Fprintln(os.Stderr, "usage: ocliv connect status google SERVICE [--profile PROFILE] [--json]")
-			return apperr.ExitCLIValidation
+		if len(argv) >= 3 && argv[1] == "google" {
+			return cmdConnectGoogleStatus(argv[2:], ops)
 		}
-		return cmdConnectGoogleStatus(argv[2:], ops)
+		return cmdConnectPrivateStatus(argv[1:], ops)
 	case "revoke":
-		if len(argv) < 3 || argv[1] != "google" {
-			fmt.Fprintln(os.Stderr, "usage: ocliv connect revoke google SERVICE [--data DIR] [--tenant TENANT] [--profile PROFILE]")
+		if len(argv) >= 3 && argv[1] == "google" {
+			return cmdConnectGoogleRevoke(argv[2:], ops)
+		}
+		return cmdConnectPrivateRevoke(argv[1:], ops)
+	case "reauthorize":
+		return cmdConnectPrivateReauthorize(argv[1:], ops)
+	case "agent":
+		return cmdConnectAgent(argv[1:], ops)
+	default:
+		if strings.HasPrefix(argv[0], "-") {
+			fmt.Fprintf(os.Stderr, "unknown connect target %q (supported: SERVICE, list, status, revoke, google)\n", argv[0])
 			return apperr.ExitCLIValidation
 		}
-		return cmdConnectGoogleRevoke(argv[2:], ops)
-	default:
-		fmt.Fprintf(os.Stderr, "unknown connect target %q (supported: google, status, revoke)\n", argv[0])
-		return apperr.ExitCLIValidation
+		return cmdConnectPrivate(argv[0], argv[1:], ops)
 	}
 }
 

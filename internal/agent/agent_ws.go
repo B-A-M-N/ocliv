@@ -20,6 +20,18 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/protocol"
 )
 
+// isSafeRequestTarget rejects control characters, CR/LF, and whitespace in
+// HTTP/1.1 request-target path/query components (OCL-R13-006).
+func isSafeRequestTarget(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // serveLocalWS performs the local HTTP/1.1 upgrade against the fixed
 // loopback target, then bridges bytes both directions. Only after the
 // upstream returns a valid 101 with a matching accept does the agent
@@ -37,9 +49,19 @@ func (rn *Runner) serveLocalWS(ctx context.Context, stream net.Conn, head protoc
 	_ = local.SetDeadline(time.Now().Add(limits.FirstByteTimeout))
 	// Replay the visitor handshake verbatim against local (headers already
 	// sanitized by the relay; key/version preserved for accept fidelity).
-	path := head.Path
+	path := head.RawPath
+	if path == "" {
+		path = head.Path
+	}
 	if path == "" {
 		path = "/"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	if !isSafeRequestTarget(path) || !isSafeRequestTarget(head.RawQuery) {
+		_ = sendAgentAbort(stream, "bad_request", "invalid websocket request target")
+		return
 	}
 	if head.RawQuery != "" {
 		path += "?" + head.RawQuery
@@ -52,15 +74,42 @@ func (rn *Runner) serveLocalWS(ctx context.Context, stream net.Conn, head protoc
 	// for the local handshake. No other upgrade token is ever sent (D11).
 	sb.WriteString("Upgrade: websocket\r\n")
 	sb.WriteString("Connection: Upgrade\r\n")
-	for k, v := range head.Headers {
+	seenCritical := map[string]bool{}
+	writeWSHeader := func(k, v string) bool {
+		if strings.ContainsAny(k, "\r\n") || strings.ContainsAny(v, "\r\n") {
+			return false
+		}
 		lk := strings.ToLower(k)
 		if lk == "host" || lk == "content-length" {
-			continue
+			return true
 		}
 		if !isWSForwardable(lk) {
-			continue
+			return true
+		}
+		// Reject duplicate critical WebSocket handshake fields (OCL-R13-006).
+		if lk == "sec-websocket-key" || lk == "sec-websocket-version" {
+			if seenCritical[lk] {
+				return false
+			}
+			seenCritical[lk] = true
 		}
 		sb.WriteString(k + ": " + v + "\r\n")
+		return true
+	}
+	if len(head.HeaderFields) > 0 {
+		for _, f := range head.HeaderFields {
+			if !writeWSHeader(f.Name, f.Value) {
+				_ = sendAgentAbort(stream, "bad_request", "invalid or duplicate websocket handshake header")
+				return
+			}
+		}
+	} else {
+		for k, v := range head.Headers {
+			if !writeWSHeader(k, v) {
+				_ = sendAgentAbort(stream, "bad_request", "invalid or duplicate websocket handshake header")
+				return
+			}
+		}
 	}
 	sb.WriteString("\r\n")
 	if _, err := io.WriteString(local, sb.String()); err != nil {

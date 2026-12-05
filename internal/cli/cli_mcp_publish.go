@@ -108,6 +108,13 @@ type mcpPublishConfig struct {
 	// expectedOwnerKey pins the enrolled key ID when invoked by a
 	// controller so a mismatched enrollment fails closed.
 	expectedOwnerKey string
+	// interactive marks an EXPLICIT, human-invoked publication (OCL-R28-013):
+	// only an interactive `ocliv mcp publish` may mint the automatic initial
+	// private connection enrollment. The unattended recovery path (daemon
+	// start, systemd run-publisher, reconnect, rebind of an existing
+	// route) restores connectivity but must NEVER mint or disclose
+	// enrollment secrets; recovery prints the existing recovery command hint.
+	interactive bool
 }
 
 // writeResourceBinding atomically publishes the canonical route URL to
@@ -710,7 +717,16 @@ func mcpTunnelOptions(port int, v6 bool, c mcpPublishConfig) (tunnelOptions, int
 }
 
 func cmdMCPPublish(argv []string) int {
-	return runMCPPublish(argv, false)
+	// OCL-R28-013: only this explicit, human-invoked entry point marks the
+	// publication as interactive. The unattended path (startServiceForeground,
+	// reached from `ocliv service run-publisher` / daemon recovery) leaves the
+	// flag false, so recovery never mints enrollment secrets.
+	cfg, code := parseMCPPublish(argv, false)
+	if code != 0 {
+		return code
+	}
+	cfg.interactive = true
+	return runMCPPublishCfg(cfg, false)
 }
 
 // resolveMCPRelay applies the publish/serve relay precedence: explicit
@@ -1109,6 +1125,14 @@ func runMCPPublish(argv []string, serve bool) int {
 	if code != 0 {
 		return code
 	}
+	return runMCPPublishCfg(cfg, serve)
+}
+
+// runMCPPublishCfg executes a parsed publication configuration. cfg.interactive
+// is false for every unattended recovery path (service run-publisher, daemon
+// reconciler, reconnect/rebind): recovery restores connectivity but never
+// mints or discloses enrollment secrets (OCL-R28-013).
+func runMCPPublishCfg(cfg mcpPublishConfig, serve bool) int {
 	if cfg.persist {
 		return persistPublishedMCP(cfg, defaultServiceOps())
 	}
@@ -1401,15 +1425,81 @@ func runMCPPublish(argv []string, serve bool) int {
 		// publisher network position.
 		if cfg.auth == "ocliv-managed" {
 			// Managed authorization has no upstream OAuth to verify: the
-			// relay is the Authorization Server for this route, so there is
-			// no upstream discovery document to match. The route is live as
-			// soon as it is registered; access is gated by operator approval
-			// at admission, never by an unauthenticated fallback.
+			// relay is the Authorization Server for this route. Automatically
+			// provision the initial owner-authorized private connection URL so
+			// ordinary publishing requires no separate enrollment command.
+			//
+			// OCL-CLOSE-001 / OCL-R28-013: issuance happens ONLY on the
+			// explicit initial publication operation (routeCreated) AND only
+			// from an explicit interactive operator invocation
+			// (cfg.interactive). Daemon recovery, reboot, reconnect, ordinary
+			// rebind of an existing route, and the unattended
+			// `service run-publisher` path never mint additional outstanding
+			// enrollment capabilities: recovery restores connectivity and
+			// prints the recovery command hint instead.
+			//
+			// SECRET CONTAINMENT ANALYSIS (OCL-R28-013): the raw enrollment
+			// URL carries a single-use enrollment capability. It is printed
+			// ONLY through secretsOut, which is os.Stdout when stdout is a
+			// real interactive terminal and os.Stderr otherwise. stderr is
+			// never captured into the systemd journal by this CLI (the
+			// unattended path never reaches this block at all), and the
+			// --json-events emitter never receives the secret. The stable
+			// post-redemption URL contract (public route URL, printed to
+			// humanOut) is unchanged — it is not a secret.
+			var initialConnURL, initialConnExpires string
+			var initialConnErr error
+			secretsOut := io.Writer(humanOut)
+			if !isTerminalStdout() {
+				// Non-TTY contexts (pipes, captures, journald-attached
+				// stderr) must not carry the enrollment URL on stdout; the
+				// challenge still lands on stderr, which the operator is
+				// watching in an interactive session. A fully unattended
+				// process never mints, so nothing is emitted there either.
+				secretsOut = os.Stderr
+			}
+			if routeCreated && cfg.interactive {
+				target := PublicationManagementTarget{
+					RelayURL: relayURL,
+					RouteID:  routeID,
+					KeyID:    keyID,
+					Key:      k,
+				}
+				var connResp *privateConnectionCreateResponse
+				connResp, _, initialConnErr = CreatePrivateConnection(target, authz.EnrollMintRequest{
+					Label:      "Default",
+					TTLSeconds: 3600,
+				}, defaultServiceOps())
+				if connResp != nil {
+					initialConnURL = connResp.EnrollmentURL
+					initialConnExpires = connResp.ExpiresAt
+				}
+			}
 			fmt.Fprintf(humanOut, "✓ route registered (managed authorization: the relay is the Authorization Server)\n")
-			fmt.Fprintf(humanOut, "  clients register via OAuth DCR, then an operator approves them:\n")
-			fmt.Fprintf(humanOut, "    ocliv authz pending --data <relay-data>\n")
-			fmt.Fprintf(humanOut, "    ocliv authz approve --data <relay-data> --client <id> --tenant <t> --route %s\n", routeID)
-			fmt.Fprintf(humanOut, "\n✓ MCP route ready (auth: %s)\n%s\n", rr.Auth, routeURL)
+			fmt.Fprintf(humanOut, "\n✓ MCP route ready (auth: %s)\n", rr.Auth)
+			if initialConnURL != "" {
+				fmt.Fprintf(secretsOut, "Private Connection URL (paste into ChatGPT or MCP client; single-use, expires %s):\n  %s\n", initialConnExpires, initialConnURL)
+				fmt.Fprintf(humanOut, "Permanent Service URL (interactive OAuth, or noninteractive Bearer auth with an Agent API key from `ocliv connect agent create %s --label NAME`):\n  %s\n", cfg.name, routeURL)
+				fmt.Fprintf(humanOut, "Manage connections: ocliv connect <service-name> | ocliv connect list <service-name>\n")
+			} else {
+				fmt.Fprintf(humanOut, "%s\n", routeURL)
+				if initialConnErr != nil {
+					// Provisioning failed but publication succeeded: keep the
+					// service up and tell the operator exactly how to recover
+					// (OCL-CLOSE-001 item 4).
+					fmt.Fprintf(humanOut, "\n! Private connection URL could not be created: %v\n", initialConnErr)
+					fmt.Fprintf(humanOut, "  The service IS published and serving; only the initial private\n")
+					fmt.Fprintf(humanOut, "  connection URL is missing. Recover with:\n")
+					fmt.Fprintf(humanOut, "    ocliv connect %s\n", cfg.name)
+				} else if routeCreated && !cfg.interactive {
+					// Unattended recovery of a newly-created route reached
+					// this block: connectivity was restored, but secret
+					// issuance is intentionally skipped (OCL-R28-013). Print
+					// the existing recovery command hint instead.
+					fmt.Fprintf(humanOut, "\nRecovery skipped automatic enrollment secret issuance (unattended run).\n")
+					fmt.Fprintf(humanOut, "Recover with:\n    ocliv connect %s\n", cfg.name)
+				}
+			}
 			emitter.emit(EventPublicationReady, routeID, routeURL, routeLeaseID, true, routeCreated, "", "")
 		} else if cfg.auth == "upstream-oauth" {
 			durl, derr := mcpRouteDiscoveryURL(routeURL, routeID)

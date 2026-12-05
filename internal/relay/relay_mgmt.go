@@ -42,7 +42,11 @@ func verifySignedMgmtBodyAndSig(r *http.Request, pub ed25519.PublicKey, key, non
 			return false
 		}
 		bodyBytes = b
-		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		if len(bodyBytes) == 0 {
+			r.Body = http.NoBody
+		} else {
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		}
 	}
 	sum := sha256.Sum256(bodyBytes)
 	bodyDigest := hex.EncodeToString(sum[:])

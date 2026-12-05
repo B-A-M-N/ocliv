@@ -15,7 +15,7 @@ for uncommitted code, and the production-isolation contract.
 
 | # | Rule | Why |
 |---|------|-----|
-| I1 | The production relay (`PiInDaSky .170`, `/var/lib/ocliv/ocliv.db`, unit `ocliv-relay`) is READ-ONLY for this qualification: no restart, no binary swap, no schemaV11 migration, no config edit. | schemaV11 is forward-only; a staging run must never reach the production DB. The pre-V11 binary refuses a V11 database, and a V11 DB is refused by pre-V11 binaries — mixing artifacts both ways leaves a relay DOWN. |
+| I1 | The production relay (`qualification-host .170`, `/var/lib/ocliv/ocliv.db`, unit `ocliv-relay`) is READ-ONLY for this qualification: no restart, no binary swap, no schemaV11 migration, no config edit. | schemaV11 is forward-only; a staging run must never reach the production DB. The pre-V11 binary refuses a V11 database, and a V11 DB is refused by pre-V11 binaries — mixing artifacts both ways leaves a relay DOWN. |
 | I2 | The staging relay uses its OWN `--data` directory (fresh SQLite, own enrollment codes, own issuer key). | The issuer key makes a managed-auth DB a secret; staging and production must never share one. |
 | I3 | Staging ports are distinct from production (relay listen, health listen, MCP port) and all bound to loopback. | The public listener is the TLS edge, never the relay. |
 | I4 | The upstream is a HARMLESS local MCP server (the `pong` fixture; no private data, no real tools). | Qualification proves the tunnel, not the payload. |
@@ -37,7 +37,7 @@ passed.
 ## 2. Build provenance (do this first, on any machine)
 
 ```sh
-cd /home/bamn/ocliv
+cd ~/ocliv
 git rev-parse HEAD                      # expect abbbe34 (remediation is uncommitted)
 git diff HEAD --stat                    # record: the 23 modified files + boundary_test.go
 sha256sum <(go build -o /tmp/ocliv-staging-bin ./cmd/ocliv && cat /tmp/ocliv-staging-bin)

@@ -11,12 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/B-A-M-N/ocliv/internal/apperr"
 	"github.com/B-A-M-N/ocliv/internal/authz"
 	"github.com/B-A-M-N/ocliv/internal/config"
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 )
 
 // catalogEntry is the unified authoritative MCP URL record shared by
@@ -1007,35 +1007,12 @@ func cmdMCPCheckWithOps(argv []string, ops serviceOps, hc *http.Client) int {
 }
 
 // readTokenFileSafe loads a bearer token from a single-FD O_NOFOLLOW regular
-// file with owner-only permissions (0600) and bounded size (OCL-003).
+// file with owner-only permissions (0600) and bounded size (OCL-003, SEC-002).
 func readTokenFileSafe(path string) (string, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return "", fmt.Errorf("open token file: %w", err)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("stat token file: %w", err)
-	}
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("token file must be a regular file")
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("token file permissions %04o are too open (require 0600)", fi.Mode().Perm())
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		if int(st.Uid) != os.Geteuid() {
-			return "", fmt.Errorf("token file is not owned by the current user")
-		}
-	}
 	const maxTokenFileBytes = 64 * 1024
-	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	raw, err := secfile.ReadProtectedFile(path, maxTokenFileBytes)
 	if err != nil {
-		return "", fmt.Errorf("read token file: %w", err)
-	}
-	if len(raw) > maxTokenFileBytes {
-		return "", fmt.Errorf("token file exceeds %d-byte limit", maxTokenFileBytes)
+		return "", fmt.Errorf("token file: %w", err)
 	}
 	tok := strings.TrimSpace(string(raw))
 	if tok == "" {

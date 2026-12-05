@@ -455,14 +455,33 @@ func cmdHostWithOps(argv []string, ops serviceOps) int {
 
 	emitHostResult(res, jsonOut)
 	if !jsonOut && svcType == "mcp" && res.Public != "" {
-		snippet, _ := json.MarshalIndent(map[string]any{
-			"mcpServers": map[string]any{
-				name: map[string]any{
-					"url": res.Public,
+		hasChatGPT := false
+		for _, p := range trustPresets {
+			if strings.EqualFold(strings.TrimSpace(p), "chatgpt") {
+				hasChatGPT = true
+				break
+			}
+		}
+		if hasChatGPT {
+			fmt.Printf("\nNext — Connect to ChatGPT:\n")
+			fmt.Printf("  1. Add this MCP URL in ChatGPT's app/connector settings: %s\n", res.Public)
+			fmt.Printf("  2. Select OAuth and complete the initial authorization.\n")
+			fmt.Printf("  3. If prompted for operator approval, approve in `ocliv ui` or `ocliv service pending %s`.\n", name)
+			fmt.Printf("  External client connection: not yet verified\n")
+		} else {
+			snippet, _ := json.MarshalIndent(map[string]any{
+				"mcpServers": map[string]any{
+					name: map[string]any{
+						"url": res.Public,
+					},
 				},
-			},
-		}, "", "  ")
-		fmt.Printf("\nClaude Desktop / Cursor snippet:\n%s\n", string(snippet))
+			}, "", "  ")
+			fmt.Printf("\nClaude Desktop / Cursor snippet:\n%s\n", string(snippet))
+			fmt.Printf("\nConnect external clients:\n")
+			fmt.Printf("  ChatGPT: ocliv trust %s chatgpt\n", name)
+			fmt.Printf("  Gemini:  ocliv connect google %s --type gemini --approve\n", name)
+			fmt.Printf("  External client connection: not yet verified\n")
+		}
 	}
 	return apperr.ExitOK
 }

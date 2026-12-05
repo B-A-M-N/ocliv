@@ -1,7 +1,6 @@
 package authz
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -46,6 +45,45 @@ var ErrClientQuota = fmt.Errorf("authz: route client quota exhausted")
 // inside the atomic registration transaction.
 var ErrTrustPolicyInactive = fmt.Errorf("authz: trust policy is inactive or revoked")
 
+// Typed authority mutation errors (OCL-R15-006, OCL-R15-007).
+var (
+	ErrPublicationNotFound  = fmt.Errorf("authz: unknown or unowned publication")
+	ErrAuthorityRevoked     = fmt.Errorf("authz: initiating authority revoked")
+	ErrAuthorityConflict    = fmt.Errorf("authz: conflicting authority revision")
+	ErrInvalidInput         = fmt.Errorf("authz: invalid policy or scope input")
+	ErrNotFound             = fmt.Errorf("authz: resource not found")
+	ErrStoreFault           = fmt.Errorf("authz: persistence failure")
+	ErrBrowserProofMismatch = fmt.Errorf("authz: browser completion proof mismatch")
+)
+
+// PublicationMutationAuthority binds management key ownership and optional
+// expected policy revision inside the security-state mutation transaction
+// (OCL-R15-006, OCL-R16-007, OCL-R16-008).
+//   - ExpectedRev == nil: unconditional mutation (no CAS precondition)
+//   - *ExpectedRev == 0:  require absence of an existing policy row
+//   - *ExpectedRev > 0:   require exact current revision match
+type PublicationMutationAuthority struct {
+	TenantID    string
+	RouteID     string
+	OwnerKeyID  string
+	ExpectedRev *uint64
+}
+
+// ClientRevocationResult describes the committed authority removals from a
+// single transaction-consistent client revocation (OCL-R15-005).
+type ClientRevocationResult struct {
+	ClientID             string
+	TenantID             string
+	RouteID              string
+	RevokedOpaqueRefresh int
+	RevokedGrant         bool
+	RevokedClient        bool
+	// RevokedAgentCredentials counts agent credential rows stamped revoked
+	// by this transaction (agent-mode clients only, OCL-R29-005). Tombstones
+	// are preserved: previously revoked rows are not re-stamped.
+	RevokedAgentCredentials int
+}
+
 // GrantStatus is the operator approval state of a client grant.
 type GrantStatus string
 
@@ -82,10 +120,11 @@ type Client struct {
 	RefreshPolicy string
 }
 
-// OpaqueRefresh represents a persistent, non-rotating opaque refresh token
-// bound to a confidential client, tenant, and route.
+// OpaqueRefresh represents a persistent opaque refresh token bound to a
+// client, tenant, route, and durable refresh-token family (OCL-PAIR-009).
 type OpaqueRefresh struct {
 	TokenHash         string
+	FamilyID          string
 	ClientID          string
 	Tenant            string
 	Route             string
@@ -131,6 +170,10 @@ type Grant struct {
 	// pairing, direct_operator, trust_policy, or federated_oidc with bound
 	// policy/issuer/subject identifiers.
 	Provenance GrantProvenance
+	// AllowedScopes is the client-specific scope ceiling approved for this
+	// grant (OCL-R13-002). Empty defaults conservatively to
+	// DefaultGrantAllowedScopes() (mcp:tools offline_access), NEVER ocliv:write.
+	AllowedScopes []string
 	// ClientName and RedirectURIs are populated by ListGrants from
 	// authz_clients for operator display.
 	ClientName   string
@@ -144,21 +187,22 @@ type Grant struct {
 // the specific challenge over the Ed25519-signed management channel without
 // copying pairing secrets.
 type Consent struct {
-	Challenge      string     `json:"challenge"`
-	ClientID       string     `json:"client_id"`
-	ClientName     string     `json:"client_name,omitempty"`
-	Tenant         string     `json:"tenant_id,omitempty"`
-	Route          string     `json:"route_id,omitempty"`
-	RedirectURI    string     `json:"redirect_uri"`
-	CodeChallenge  string     `json:"-"`
-	State          string     `json:"-"`
-	Resource       string     `json:"resource,omitempty"`
-	Scope          string     `json:"scope,omitempty"`
-	Decision       string     `json:"decision"` // "pending" | "approved" | "denied"
-	DecidedAt      *time.Time `json:"decided_at,omitempty"`
-	DecidedByKeyID string     `json:"decided_by_key_id,omitempty"`
-	ExpiresAt      time.Time  `json:"expires_at"`
-	ConsumedAt     *time.Time `json:"consumed_at,omitempty"`
+	Challenge        string     `json:"challenge"`
+	ClientID         string     `json:"client_id"`
+	ClientName       string     `json:"client_name,omitempty"`
+	Tenant           string     `json:"tenant_id,omitempty"`
+	Route            string     `json:"route_id,omitempty"`
+	RedirectURI      string     `json:"redirect_uri"`
+	CodeChallenge    string     `json:"-"`
+	State            string     `json:"-"`
+	Resource         string     `json:"resource,omitempty"`
+	Scope            string     `json:"scope,omitempty"`
+	Decision         string     `json:"decision"` // "pending" | "approved" | "denied"
+	DecidedAt        *time.Time `json:"decided_at,omitempty"`
+	DecidedByKeyID   string     `json:"decided_by_key_id,omitempty"`
+	BrowserProofHash string     `json:"-"`
+	ExpiresAt        time.Time  `json:"expires_at"`
+	ConsumedAt       *time.Time `json:"consumed_at,omitempty"`
 }
 
 // Expired reports whether the challenge has passed its expiry.
@@ -234,8 +278,9 @@ type Store interface {
 	// atomic transaction before activating a federated grant (OCL-005).
 	ApproveFederatedGrantAtomic(req FederatedGrantActivation) error
 	CreateOpaqueRefresh(r OpaqueRefresh) error
-	RotateOpaqueRefresh(oldHash, newHash, clientID, tenant, route string, now time.Time, extendBy time.Duration) (*OpaqueRefresh, error)
-	ExtendOpaqueRefresh(tokenHash, clientID, tenant, route string, now time.Time, extendBy time.Duration) (*OpaqueRefresh, error)
+	GetOpaqueRefresh(tokenHash, clientID, tenant, route string) (*OpaqueRefresh, error)
+	RotateOpaqueRefresh(oldHash, newHash, clientID, tenant, route, expectedScope string, now time.Time, extendBy time.Duration) (*OpaqueRefresh, error)
+	ExtendOpaqueRefresh(tokenHash, clientID, tenant, route, expectedScope string, now time.Time, extendBy time.Duration) (*OpaqueRefresh, error)
 	RevokeOpaqueRefresh(tokenHash, tenant, route string, now time.Time) error
 	RevokeOpaqueRefreshForClient(clientID string) error
 
@@ -260,6 +305,18 @@ type Store interface {
 	// no longer exists, and leaving it active would let a later route
 	// with the same id inherit it.
 	RevokeGrantsForRoute(tenant, route string) (int, error)
+
+	// Durable publication-scoped authorization policy and client-specific
+	// grant scope bounds (OCL-R13-001, OCL-R13-002, OCL-R14-002, OCL-R15-005/006).
+	GetPublicationPolicy(tenant, route string) (*PublicationAuthorityPolicy, error)
+	SetPublicationPolicy(p PublicationAuthorityPolicy) (*PublicationAuthorityPolicy, error)
+	SetPublicationPolicyAuthorized(auth PublicationMutationAuthority, p PublicationAuthorityPolicy) (*PublicationAuthorityPolicy, error)
+	SetGrantAllowedScopes(clientID, tenant, route string, scopes []string) (*GrantScopeMutationResult, error)
+	SetGrantAllowedScopesAuthorized(auth PublicationMutationAuthority, clientID string, scopes []string) (*GrantScopeMutationResult, error)
+	RevokeClientAuthority(auth PublicationMutationAuthority, clientID string) (*ClientRevocationResult, error)
+	RevokeTrustPolicyAuthorized(auth PublicationMutationAuthority, idOrKind string) (int, error)
+	SetVisitorAuthPolicyAuthorized(auth PublicationMutationAuthority, p VisitorAuthPolicy) error
+	RevokeVisitorAuthPolicyAuthorized(auth PublicationMutationAuthority) (int, error)
 
 	// SetPairingSecret issues (or rotates) the pairing secret for a grant,
 	// storing only its hash. The plaintext is returned once to the
@@ -286,10 +343,18 @@ type Store interface {
 	// (Ed25519 keyID). Approval activates the durable grant (operator_tx) in
 	// the same transaction without issuing or copying pairing secrets.
 	DecideConsentTransaction(challenge, tenant, route, operatorKeyID string, approve bool) (*Consent, error)
+	// DecideConsentTransactionAuthorized verifies live publication ownership
+	// inside the same mutation transaction as the consent decision (OCL-PAIR-007).
+	DecideConsentTransactionAuthorized(auth PublicationMutationAuthority, challenge, operatorKeyID string, approve bool) (*Consent, error)
 	// ConsumeDecidedConsent atomically consumes an approved or denied consent
 	// transaction scoped to (tenant, route) so it can complete the OAuth
 	// browser redirect at most once.
 	ConsumeDecidedConsent(challenge, expectedTenant, expectedRoute string) (*Consent, error)
+	// CompleteApprovedConsentWithCode atomically verifies the browser completion
+	// proof, client, active grant, publication/visitor policy, consumes the
+	// decided consent, and (when approved) persists preparedCode in ONE
+	// transaction (OCL-PAIR-005, OCL-PAIR-006).
+	CompleteApprovedConsentWithCode(challenge, expectedTenant, expectedRoute, browserProofHash string, preparedCode Code) (*Consent, error)
 
 	// CountClients reports clients registered for a route.
 	CountClients(tenant, route string) (int, error)
@@ -324,6 +389,10 @@ type Store interface {
 	// revocation is idempotent (a repeat revoke is a success), while a
 	// rotation burn must be observable to the loser.
 	BurnToken(jti, clientID, tenant, route string) (bool, error)
+	// BurnRefreshTokenAuthorized atomically revalidates live client/grant/policy
+	// and scope authority AND burns the presented public refresh token jti
+	// inside ONE transaction (OCL-R9-011, OCL-R14-001).
+	BurnRefreshTokenAuthorized(jti, clientID, tenant, route, requestedScope string) (bool, error)
 	// IsTokenRevoked reports whether a jti is revoked for this tenant+route.
 	// Revocation is scoped so one route's revocation cannot affect another.
 	IsTokenRevoked(jti, tenant, route string) (bool, error)
@@ -340,27 +409,135 @@ type Store interface {
 	ListHostObservations(tenant, route string, limit int) ([]HostObservation, error)
 
 	CreateCode(c Code) error
+	// PeekCode reads and validates an unconsumed, unexpired code bound to
+	// (client, tenant, route) without consuming it (OCL-R3-006).
+	PeekCode(code, client, tenant, route string) (*Code, error)
+	// InvalidateCode marks an authorization code consumed without issuing
+	// credentials (used for fail-closed PKCE anti-brute-force invalidation).
+	InvalidateCode(code, client, tenant, route string) error
 	// ConsumeCode atomically marks a code consumed and returns it, scoped
 	// to the expected client + tenant + route. The scope check happens
 	// before any consumption write, so a foreign route's redemption
 	// attempt can neither mint tokens nor destroy another route's code.
 	ConsumeCode(code, client, tenant, route string) (*Code, error)
+	// ConsumeCodeWithOpaqueRefresh is the authoritative issuance transaction:
+	// it atomically revalidates active client + active grant inside ONE
+	// transaction, consumes the authorization code, and inserts any prepared
+	// opaque refresh token so any failure rolls back code consumption
+	// (OCL-R4-005, OCL-R6-007).
+	ConsumeCodeWithOpaqueRefresh(code, client, tenant, route string, refresh *OpaqueRefresh) (*Code, error)
+
+	// Owner-authorized, capability-bound connection enrollments (V27).
+	CreateEnrollmentAuthorized(auth PublicationMutationAuthority, e Enrollment) error
+	GetEnrollmentByCapHash(capHash, tenant, route string) (*Enrollment, error)
+	GetEnrollmentByID(id, tenant, route string) (*Enrollment, error)
+	ListEnrollments(tenant, route string) ([]Enrollment, error)
+	RegisterEnrollmentCandidate(capHash, tenant, route string, c Client, now time.Time) (*Enrollment, error)
+	PrepareEnrollmentAuthCode(capHash, clientID, tenant, route string, code Code, now time.Time) (*Enrollment, error)
+	SettleEnrollmentCodeWithOpaqueRefresh(capHash, code, clientID, tenant, route string, refresh *OpaqueRefresh, now time.Time) (*Code, *Enrollment, error)
+	HasActiveEnrolledResource(clientID, tenant, route, capHash string) (bool, error)
+	RevokeEnrollmentAuthorized(auth PublicationMutationAuthority, enrollmentID string, now time.Time) (*ClientRevocationResult, error)
+	// ReauthorizeEnrollmentAuthorized atomically replaces one enrollment with
+	// a fresh capability: owner authority, previous enrollment state,
+	// replacement scope ceiling, and quota are validated in the same
+	// transaction that revokes the previous enrollment and inserts the
+	// replacement (OCL-CLOSE-002). A replacement failure leaves the previous
+	// enrollment fully valid. The caller invalidates live streams only after
+	// this returns success.
+	ReauthorizeEnrollmentAuthorized(auth PublicationMutationAuthority, previousID string, replacement Enrollment, now time.Time) (*EnrollmentReplacementResult, error)
+	PruneExpiredEnrollmentState(now time.Time) (int, error)
+
+	// Owner-issued agent API credentials (V28, OCL-AGENT-001/003).
+	CreateAgentCredentialAuthorized(auth PublicationMutationAuthority, iss AgentCredentialIssuance, now time.Time) (*AgentCredential, error)
+	GetAgentCredential(id, tenant, route string) (*AgentCredential, error)
+	ListAgentCredentials(tenant, route string) ([]AgentCredential, error)
+	// RevokeAgentCredentialAuthorized revokes exactly ONE credential;
+	// the agent client identity and grant survive so a rotated successor
+	// keeps working (OCL-R28-005).
+	RevokeAgentCredentialAuthorized(auth PublicationMutationAuthority, credentialID string, now time.Time) (*AgentCredentialRotationResult, error)
+	// RevokeAgentIdentityAuthorized withdraws the entire agent identity:
+	// all credentials of the client, the client, its grant, and refresh
+	// tokens (OCL-R28-005).
+	RevokeAgentIdentityAuthorized(auth PublicationMutationAuthority, clientID string, now time.Time) (*ClientRevocationResult, error)
+	// RotateAgentCredentialAuthorized atomically replaces one credential
+	// while preserving the stable client identity, label, and issuing
+	// authority (OCL-R28-006 — no newClientID parameter).
+	RotateAgentCredentialAuthorized(auth PublicationMutationAuthority, previousID string, replacement AgentCredential, now time.Time) (*AgentCredentialRotationResult, error)
+	// ValidateAgentCredential runs the full agent admission predicate for a
+	// presented raw key against one exact (tenant, route): hash match
+	// (constant time), not revoked, not expired, client active, grant active
+	// with live scope policy. Any failure denies; no verifier fallback.
+	ValidateAgentCredential(rawKey, tenant, route string, now time.Time) (*AgentCredential, error)
+	// TouchAgentCredentialLastUsed records bounded last-use telemetry.
+	TouchAgentCredentialLastUsed(id string, now time.Time) error
 }
 
 // MemStore is an in-memory Store for tests and local evaluation.
 type MemStore struct {
-	mu              sync.Mutex
-	clients         map[string]*Client
-	grants          map[string]*Grant // key: clientID + "\x00" + tenant + "\x00" + route
-	codes           map[string]*Code
-	revocations     map[string]time.Time // key: jti\x00tenant\x00route -> revokedAt
-	consent         map[string]*Consent
-	audit           []AuthzAudit
-	hostObs         []HostObservation
-	opaqueRefresh   map[string]*OpaqueRefresh
-	trustPolicies   map[string]*ClientTrustPolicy
-	visitorPolicies map[string]*VisitorAuthPolicy // key: tenant + "\x00" + route
-	oidcTx          map[string]*OIDCTransaction
+	mu                   sync.Mutex
+	clients              map[string]*Client
+	grants               map[string]*Grant // key: clientID + "\x00" + tenant + "\x00" + route
+	codes                map[string]*Code
+	revocations          map[string]time.Time // key: jti\x00tenant\x00route -> revokedAt
+	consent              map[string]*Consent
+	audit                []AuthzAudit
+	hostObs              []HostObservation
+	opaqueRefresh        map[string]*OpaqueRefresh
+	trustPolicies        map[string]*ClientTrustPolicy
+	visitorPolicies      map[string]*VisitorAuthPolicy // key: tenant + "\x00" + route
+	oidcTx               map[string]*OIDCTransaction
+	pubPolicies          map[string]*PublicationAuthorityPolicy // key: tenant + "\x00" + route
+	enrollments          map[string]*Enrollment
+	enrollmentCandidates map[string]map[string]bool // enrollmentID -> set of candidate clientIDs
+	agentCredentials     map[string]*memAgentCredential
+	// agentKeys models the publisher key lifecycle (MemStore parity with the
+	// SQLStore agent_keys authority checks, OCL-AGENT-003): key ID ->
+	// {tenant, active, revokedAt}. Keys absent from this map are treated as
+	// valid with MemStore deferring owner validation to the relay layer
+	// (mirrors the pre-existing publicationRevokedLocked contract).
+	agentKeys map[string]*memAgentKey
+	// publicationAuthorities is the explicit publication ownership fixture
+	// (OCL-R28-009): key (tenant, route) -> owner/revocation state.
+	publicationAuthorities map[string]*memPublicationAuthority
+}
+
+// memAgentKey captures the restore-relevant lifecycle of one publisher key
+// for MemStore authority checks.
+type memAgentKey struct {
+	tenant    string
+	active    bool
+	revokedAt *time.Time
+}
+
+// SetAgentKeyStatus records a publisher key's lifecycle state for MemStore
+// authority validation. Test and relay setup paths register keys here; keys
+// never registered are treated as valid (relay-layer ownership check).
+func (m *MemStore) SetAgentKeyStatus(keyID, tenant string, active bool, revokedAt *time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.agentKeys == nil {
+		m.agentKeys = map[string]*memAgentKey{}
+	}
+	m.agentKeys[keyID] = &memAgentKey{tenant: tenant, active: active, revokedAt: revokedAt}
+}
+
+// verifyAgentKeyAuthorityLocked enforces the same key-authority predicate as
+// the SQLStore: an explicitly registered key must belong to the authority's
+// tenant and be active and unrevoked.
+func (m *MemStore) verifyAgentKeyAuthorityLocked(auth PublicationMutationAuthority) error {
+	if auth.OwnerKeyID == "" {
+		return nil
+	}
+	k, ok := m.agentKeys[auth.OwnerKeyID]
+	if !ok {
+		// Unregistered keys: relay-layer ownership validation, same contract
+		// as publicationRevokedLocked.
+		return nil
+	}
+	if k.tenant != auth.TenantID || !k.active || k.revokedAt != nil {
+		return ErrAuthorityRevoked
+	}
+	return nil
 }
 
 // NewMemStore returns an empty in-memory store.
@@ -396,751 +573,13 @@ func MintPairingSecret() (string, error) {
 	return "pair_" + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-func grantKey(clientID, tenant, route string) string {
-	return clientID + "\x00" + tenant + "\x00" + route
-}
-
-// RegisterClient adds a client. Re-registering an existing id is rejected.
-func (m *MemStore) RegisterClient(c Client) error {
-	if c.ID == "" {
-		return fmt.Errorf("authz: client id is required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.clients[c.ID]; ok {
-		return fmt.Errorf("authz: client %q already registered", c.ID)
-	}
-	cp := c
-	m.clients[c.ID] = &cp
-	return nil
-}
-
-// GetClient returns a copy of the client.
-func (m *MemStore) GetClient(id string) (*Client, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.clients[id]
-	if !ok {
-		return nil, fmt.Errorf("authz: unknown client %q", id)
-	}
-	cp := *c
-	cp.RedirectURIs = append([]string(nil), c.RedirectURIs...)
-	return &cp, nil
-}
-
-// RevokeClient marks a client revoked. It does not delete it: the id stays
-// reserved so it cannot be re-registered to bypass the revocation.
-func (m *MemStore) RevokeClient(id string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.clients[id]
-	if !ok {
-		return fmt.Errorf("authz: unknown client %q", id)
-	}
-	now := time.Now()
-	c.RevokedAt = &now
-	return nil
-}
-
-// CreateGrant stores a grant. Re-creating an existing grant is rejected so a
-// pending approval cannot be silently overwritten.
-func (m *MemStore) CreateGrant(g Grant) error {
-	if g.ClientID == "" || g.Tenant == "" || g.Route == "" {
-		return fmt.Errorf("authz: grant requires client, tenant, and route")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.clients[g.ClientID]
-	if !ok {
-		return fmt.Errorf("authz: grant for unknown client %q", g.ClientID)
-	}
-	if c.Tenant == "" || c.Route == "" {
-		return fmt.Errorf("authz: client %q has no route registration scope; refusing grant", g.ClientID)
-	}
-	if c.Tenant != g.Tenant || c.Route != g.Route {
-		return fmt.Errorf("authz: client %q is registered for tenant %q route %q, not tenant %q route %q",
-			g.ClientID, c.Tenant, c.Route, g.Tenant, g.Route)
-	}
-	k := grantKey(g.ClientID, g.Tenant, g.Route)
-	if _, ok := m.grants[k]; ok {
-		return fmt.Errorf("authz: grant already exists for client %q route %q", g.ClientID, g.Route)
-	}
-	cp := g
-	m.grants[k] = &cp
-	return nil
-}
-
-// GetGrant returns a copy of the grant.
-func (m *MemStore) GetGrant(clientID, tenant, route string) (*Grant, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g, ok := m.grants[grantKey(clientID, tenant, route)]
-	if !ok {
-		return nil, fmt.Errorf("authz: no grant for client %q route %q", clientID, route)
-	}
-	cp := *g
-	return &cp, nil
-}
-
-// ApproveGrant flips a pending grant to active. If the client has not yet
-// initiated an authorize request for this route, the grant is created active.
-// A revoked grant is never resurrected: approval is not un-revocation.
-func (m *MemStore) ApproveGrant(clientID, tenant, route string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := grantKey(clientID, tenant, route)
-	g, ok := m.grants[k]
-	if !ok {
-		m.grants[k] = &Grant{
-			ClientID:  clientID,
-			Tenant:    tenant,
-			Route:     route,
-			Status:    GrantActive,
-			CreatedAt: time.Now(),
-			UpdatedAt: time.Now(),
-		}
-		return nil
-	}
-	if g.Status == GrantRevoked {
-		return fmt.Errorf("authz: grant for client %q route %q is revoked; revocation is terminal", clientID, route)
-	}
-	g.Status = GrantActive
-	g.UpdatedAt = time.Now()
-	return nil
-}
-
-// ApproveGrantWithPairingSecret atomically activates the grant and issues
-// the pairing credential. A failure at any step leaves the grant exactly as
-// it was: no ACTIVE grant without a usable credential, and no credential
-// for an unapproved grant.
-func (m *MemStore) ApproveGrantWithPairingSecret(clientID, tenant, route, secret string, ttl time.Duration) error {
-	if secret == "" {
-		return fmt.Errorf("authz: pairing secret is required")
-	}
-	if ttl <= 0 {
-		return fmt.Errorf("authz: pairing ttl must be positive")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, cok := m.clients[clientID]
-	if !cok {
-		return fmt.Errorf("authz: approve grant for unknown client %q", clientID)
-	}
-	if c.Tenant == "" || c.Route == "" {
-		return fmt.Errorf("authz: client %q has no route registration scope; refusing approval", clientID)
-	}
-	if c.Tenant != tenant || c.Route != route {
-		return fmt.Errorf("authz: client %q is registered for tenant %q route %q, not tenant %q route %q",
-			clientID, c.Tenant, c.Route, tenant, route)
-	}
-	if vp, ok := m.visitorPolicies[visitorPolicyKey(tenant, route)]; ok && vp.IsActiveFederated() {
-		return fmt.Errorf("%w: pairing approval is prohibited on federated route", ErrFederatedPolicyRequired)
-	}
-	k := grantKey(clientID, tenant, route)
-	now := time.Now()
-	g, ok := m.grants[k]
-	if !ok {
-		g = &Grant{
-			ClientID: clientID,
-			Tenant:   tenant,
-			Route:    route,
-			Status:   GrantActive,
-		}
-		m.grants[k] = g
-	}
-	if g.Status == GrantRevoked {
-		return fmt.Errorf("authz: grant for client %q route %q is revoked; revocation is terminal", clientID, route)
-	}
-	g.Status = GrantActive
-	g.PairingHash = HashSecret(secret)
-	g.PairingIssuedAt = now
-	g.PairingExpiresAt = now.Add(ttl)
-	g.PairingConsumedAt = nil
-	g.Provenance = GrantProvenance{Method: GrantMethodPairing}
-	g.UpdatedAt = now
-	return nil
-}
-
-// ApproveGrantDirect activates a grant with SkipPairing=true for a client
-// registered in the same tenant (allowing cross-route grants).
-func (m *MemStore) ApproveGrantDirect(clientID, tenant, route string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, cok := m.clients[clientID]
-	if !cok {
-		return fmt.Errorf("authz: approve grant for unknown client %q", clientID)
-	}
-	if c.Tenant == "" {
-		return fmt.Errorf("authz: client %q has no tenant registration scope; refusing approval", clientID)
-	}
-	if c.Tenant != tenant {
-		return fmt.Errorf("authz: client %q is registered for tenant %q, not tenant %q",
-			clientID, c.Tenant, tenant)
-	}
-	if vp, ok := m.visitorPolicies[visitorPolicyKey(tenant, route)]; ok && vp.IsActiveFederated() {
-		return fmt.Errorf("%w: direct approval is prohibited on federated route", ErrFederatedPolicyRequired)
-	}
-	k := grantKey(clientID, tenant, route)
-	now := time.Now()
-	g, ok := m.grants[k]
-	if !ok {
-		g = &Grant{
-			ClientID:  clientID,
-			Tenant:    tenant,
-			Route:     route,
-			Status:    GrantActive,
-			CreatedAt: now,
-		}
-		m.grants[k] = g
-	}
-	if g.Status == GrantRevoked {
-		return fmt.Errorf("authz: grant for client %q route %q is revoked; revocation is terminal", clientID, route)
-	}
-	g.Status = GrantActive
-	g.SkipPairing = true
-	g.Provenance = GrantProvenance{Method: GrantMethodDirectOperator}
-	g.UpdatedAt = now
-	return nil
-}
-
-// ApproveGrantWithProvenance atomically activates a grant with explicit
-// authorization provenance (OCL-005, OCL-006).
-func (m *MemStore) ApproveGrantWithProvenance(clientID, tenant, route string, skipPairing bool, prov GrantProvenance) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, cok := m.clients[clientID]
-	if !cok {
-		return fmt.Errorf("authz: approve grant for unknown client %q", clientID)
-	}
-	if c.Tenant == "" || c.Tenant != tenant {
-		return fmt.Errorf("authz: client %q is not registered for tenant %q", clientID, tenant)
-	}
-	if prov.Method == "" {
-		prov.Method = GrantMethodLegacy
-	}
-	k := grantKey(clientID, tenant, route)
-	now := time.Now()
-	g, ok := m.grants[k]
-	if !ok {
-		g = &Grant{
-			ClientID:  clientID,
-			Tenant:    tenant,
-			Route:     route,
-			Status:    GrantActive,
-			CreatedAt: now,
-		}
-		m.grants[k] = g
-	}
-	if g.Status == GrantRevoked {
-		return fmt.Errorf("authz: grant for client %q route %q is revoked; revocation is terminal", clientID, route)
-	}
-	g.Status = GrantActive
-	g.SkipPairing = skipPairing
-	g.Provenance = prov
-	g.UpdatedAt = now
-	return nil
-}
-
-// ApproveFederatedGrantAtomic transactionally validates client identity,
-// redirect URI, current visitor policy state & revision, allowed issuer &
-// subject, current trust policy, and grant revocation under the store lock
-// before activating the federated grant (OCL-005).
-func (m *MemStore) ApproveFederatedGrantAtomic(req FederatedGrantActivation) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, cok := m.clients[req.ClientID]
-	if !cok || c.RevokedAt != nil {
-		return fmt.Errorf("authz: client %q unknown or revoked", req.ClientID)
-	}
-	if c.Tenant == "" || c.Tenant != req.Tenant || (c.Route != "" && c.Route != req.Route) {
-		return fmt.Errorf("authz: client %q is not bound to tenant %q route %q", req.ClientID, req.Tenant, req.Route)
-	}
-	if req.RedirectURI != "" {
-		if err := ValidateRedirectURI(req.RedirectURI, c.RedirectURIs); err != nil {
-			return fmt.Errorf("authz: redirect_uri not bound to client: %w", err)
-		}
-	}
-	vp, ok := m.visitorPolicies[visitorPolicyKey(req.Tenant, req.Route)]
-	if !ok || !vp.IsActiveFederated() {
-		return fmt.Errorf("%w: visitor auth policy inactive", ErrPolicyRevisionMismatch)
-	}
-	if req.ExpectedPolicyRevision > 0 && vp.Revision != req.ExpectedPolicyRevision {
-		return fmt.Errorf("%w: expected revision %d, current %d", ErrPolicyRevisionMismatch, req.ExpectedPolicyRevision, vp.Revision)
-	}
-	if !vp.AllowsSubject(req.OwnerIssuer, req.OwnerSubject) {
-		return fmt.Errorf("authz: subject %q under issuer %q is not allowed by active visitor policy", req.OwnerSubject, req.OwnerIssuer)
-	}
-	if vp.ClientPolicy != "" || req.TrustPolicyID != "" {
-		if req.TrustPolicyID == "" {
-			return fmt.Errorf("%w: missing required trust policy binding", ErrTrustPolicyInactive)
-		}
-		tp, tpok := m.trustPolicies[req.TrustPolicyID]
-		if !tpok || !tp.Enabled || tp.RevokedAt != nil || tp.TenantID != req.Tenant || tp.RouteID != req.Route {
-			return ErrTrustPolicyInactive
-		}
-		if !ExactRedirectURISetEqual(tp.RedirectURIs, c.RedirectURIs) {
-			return ErrTrustPolicyInactive
-		}
-		if vp.ClientPolicy != "" && vp.ClientPolicy != "custom" && tp.Kind != vp.ClientPolicy {
-			return ErrTrustPolicyInactive
-		}
-	}
-	k := grantKey(req.ClientID, req.Tenant, req.Route)
-	now := time.Now().UTC()
-	g, exists := m.grants[k]
-	if exists && g.Status == GrantRevoked {
-		return fmt.Errorf("authz: grant for client %q route %q is revoked; revocation is terminal", req.ClientID, req.Route)
-	}
-	if !exists {
-		g = &Grant{
-			ClientID:  req.ClientID,
-			Tenant:    req.Tenant,
-			Route:     req.Route,
-			CreatedAt: now,
-		}
-		m.grants[k] = g
-	}
-	g.Status = GrantActive
-	g.SkipPairing = false
-	g.Provenance = GrantProvenance{
-		Method:        GrantMethodFederatedOIDC,
-		TrustPolicyID: req.TrustPolicyID,
-		OwnerIssuer:   req.OwnerIssuer,
-		OwnerSubject:  req.OwnerSubject,
-	}
-	g.UpdatedAt = now
-	return nil
-}
-
-// RevokeGrantsForRoute revokes every grant of one route.
-func (m *MemStore) RevokeGrantsForRoute(tenant, route string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
-	for _, g := range m.grants {
-		if g.Tenant != tenant || g.Route != route || g.Status == GrantRevoked {
-			continue
-		}
-		g.Status = GrantRevoked
-		g.UpdatedAt = time.Now()
-		n++
-	}
-	return n, nil
-}
-
-// RevokeGrant flips a grant to revoked. It is immediate and permanent.
-func (m *MemStore) RevokeGrant(clientID, tenant, route string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g, ok := m.grants[grantKey(clientID, tenant, route)]
-	if !ok {
-		return fmt.Errorf("authz: no grant to revoke for client %q route %q", clientID, route)
-	}
-	g.Status = GrantRevoked
-	g.UpdatedAt = time.Now()
-	return nil
-}
-
-// SetPairingSecret issues (or rotates) the pairing secret for a grant,
-// storing only its hash, and stamps its expiry. Rotation clears any
-// previous consumption state so a fresh credential starts clean.
-func (m *MemStore) SetPairingSecret(clientID, tenant, route, secret string, ttl time.Duration) error {
-	if secret == "" {
-		return fmt.Errorf("authz: pairing secret is required")
-	}
-	if ttl <= 0 {
-		return fmt.Errorf("authz: pairing ttl must be positive")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g, ok := m.grants[grantKey(clientID, tenant, route)]
-	if !ok {
-		return fmt.Errorf("authz: no grant for client %q route %q", clientID, route)
-	}
-	now := time.Now()
-	g.PairingHash = HashSecret(secret)
-	g.PairingIssuedAt = now
-	g.PairingExpiresAt = now.Add(ttl)
-	g.PairingConsumedAt = nil
-	g.UpdatedAt = now
-	return nil
-}
-
-// ConsumePairingSecret validates and burns the secret in one step. A
-// missing, expired, consumed, or mismatched secret fails closed; only the
-// single correct use marks the credential consumed.
-func (m *MemStore) ConsumePairingSecret(clientID, tenant, route, secret string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g, ok := m.grants[grantKey(clientID, tenant, route)]
-	if !ok {
-		return false, fmt.Errorf("authz: no grant for client %q route %q", clientID, route)
-	}
-	if g.PairingHash == "" {
-		return false, nil
-	}
-	if g.PairingConsumedAt != nil {
-		return false, nil
-	}
-	if !g.PairingExpiresAt.IsZero() && time.Now().After(g.PairingExpiresAt) {
-		return false, nil
-	}
-	if !hmac.Equal([]byte(g.PairingHash), []byte(HashSecret(secret))) {
-		return false, nil
-	}
-	now := time.Now()
-	g.PairingConsumedAt = &now
-	return true, nil
-}
-
-// CountClients reports clients registered through one tenant + route.
-func (m *MemStore) CountClients(tenant, route string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
-	for _, c := range m.clients {
-		if c.Tenant == tenant && c.Route == route {
-			n++
-		}
-	}
-	return n, nil
-}
-
-// TryRegisterClient is the in-memory bound check, safe LRU eviction, and
-// insert under the store mutex, so the operation is atomic by construction.
-// It deliberately does NOT call RegisterClient: sync.Mutex is not
-// reentrant, so the insert is inlined here under the same lock hold.
-func (m *MemStore) TryRegisterClient(c Client) error {
-	if c.ID == "" {
-		return fmt.Errorf("authz: client id is required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.tryRegisterClientLocked(c)
-}
-
-func (m *MemStore) tryRegisterClientLocked(c Client) error {
-	if _, ok := m.clients[c.ID]; ok {
-		return fmt.Errorf("authz: client %q already registered", c.ID)
-	}
-	n := 0
-	claimed := make(map[string]bool, len(m.grants))
-	for _, g := range m.grants {
-		if g.Status == GrantActive || g.Status == GrantRevoked {
-			claimed[grantKey(g.ClientID, g.Tenant, g.Route)] = true
-		}
-	}
-	oldestID := ""
-	var oldest time.Time
-	for _, existing := range m.clients {
-		if existing.Tenant == c.Tenant && existing.Route == c.Route {
-			n++
-			if existing.RevokedAt == nil && !claimed[grantKey(existing.ID, existing.Tenant, existing.Route)] &&
-				(oldestID == "" || existing.CreatedAt.Before(oldest) ||
-					existing.CreatedAt.Equal(oldest) && existing.ID < oldestID) {
-				oldestID = existing.ID
-				oldest = existing.CreatedAt
-			}
-		}
-	}
-	if n >= MaxClientsPerRoute {
-		if oldestID == "" {
-			return ErrClientQuota
-		}
-		if victim, ok := m.clients[oldestID]; ok {
-			delete(m.grants, grantKey(oldestID, victim.Tenant, victim.Route))
-		}
-		delete(m.clients, oldestID)
-	}
-	cp := c
-	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = time.Now()
-	}
-	m.clients[c.ID] = &cp
-	return nil
-}
-
-// PruneAbandonedClients removes registrations older than
-// MaxPendingClientAge that no grant row attaches to. A revoked client
-// and any client with a grant (active OR revoked) are preserved.
-func (m *MemStore) PruneAbandonedClients(now time.Time) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cutoff := now.Add(-MaxPendingClientAge)
-	claimed := make(map[string]bool, len(m.grants))
-	for _, g := range m.grants {
-		if g.Status == GrantActive || g.Status == GrantRevoked {
-			claimed[grantKey(g.ClientID, g.Tenant, g.Route)] = true
-		}
-	}
-	n := 0
-	for id, c := range m.clients {
-		if c.RevokedAt != nil || claimed[grantKey(id, c.Tenant, c.Route)] {
-			continue
-		}
-		if c.CreatedAt.Before(cutoff) {
-			delete(m.grants, grantKey(id, c.Tenant, c.Route))
-			delete(m.clients, id)
-			n++
-		}
-	}
-	return n, nil
-}
-
-// CountPendingConsents reports unconsumed, unexpired challenges for a route.
-func (m *MemStore) CountPendingConsents(tenant, route string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
-	for _, c := range m.consent {
-		if c.Tenant == tenant && c.Route == route && c.ConsumedAt == nil && !c.Expired() {
-			n++
-		}
-	}
-	return n, nil
-}
-
-// ListPendingConsents returns unconsumed, unexpired, pending consent
-// transactions for (tenant, route), newest first.
-func (m *MemStore) ListPendingConsents(tenant, route string) ([]Consent, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]Consent, 0)
-	for _, c := range m.consent {
-		dec := c.Decision
-		if dec == "" {
-			dec = "pending"
-		}
-		if c.Tenant == tenant && c.Route == route && c.ConsumedAt == nil && !c.Expired() && dec == "pending" {
-			cp := *c
-			cp.Decision = dec
-			if cl, ok := m.clients[c.ClientID]; ok && cl != nil {
-				cp.ClientName = cl.Name
-			}
-			out = append(out, cp)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].ExpiresAt.After(out[j].ExpiresAt)
-	})
-	return out, nil
-}
-
-// GetConsentStatus returns the current state of a consent challenge scoped to
-// (tenant, route) without consuming it.
-func (m *MemStore) GetConsentStatus(challenge, tenant, route string) (*Consent, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.consent[challenge]
-	if !ok || c.Tenant != tenant || c.Route != route {
-		return nil, fmt.Errorf("authz: unknown consent challenge")
-	}
-	cp := *c
-	if cp.Decision == "" {
-		cp.Decision = "pending"
-	}
-	return &cp, nil
-}
-
-// DecideConsentTransaction atomically approves or denies one pending consent
-// transaction on behalf of the authenticated publisher operator (Ed25519 keyID).
-func (m *MemStore) DecideConsentTransaction(challenge, tenant, route, operatorKeyID string, approve bool) (*Consent, error) {
-	if challenge == "" || tenant == "" || route == "" {
-		return nil, fmt.Errorf("authz: challenge, tenant, and route are required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if vp, ok := m.visitorPolicies[visitorPolicyKey(tenant, route)]; ok && vp.IsActiveFederated() {
-		return nil, fmt.Errorf("%w: native consent decision prohibited on federated route", ErrFederatedPolicyRequired)
-	}
-	c, ok := m.consent[challenge]
-	if !ok || c.Tenant != tenant || c.Route != route {
-		return nil, fmt.Errorf("authz: unknown consent challenge")
-	}
-	if c.ConsumedAt != nil {
-		return nil, fmt.Errorf("authz: consent challenge already consumed")
-	}
-	if c.Expired() {
-		return nil, fmt.Errorf("authz: consent challenge expired")
-	}
-	if c.Decision != "" && c.Decision != "pending" {
-		return nil, fmt.Errorf("authz: consent challenge already %s", c.Decision)
-	}
-	cl, cok := m.clients[c.ClientID]
-	if !cok || cl.RevokedAt != nil || cl.Tenant != tenant || (cl.Route != "" && cl.Route != route) {
-		return nil, fmt.Errorf("authz: client %q is unknown or revoked", c.ClientID)
-	}
-	now := time.Now().UTC()
-	if approve {
-		k := grantKey(c.ClientID, tenant, route)
-		g, gok := m.grants[k]
-		if gok && g.Status == GrantRevoked {
-			return nil, fmt.Errorf("authz: grant for client %q route %q is revoked; revocation is terminal", c.ClientID, route)
-		}
-		if !gok {
-			g = &Grant{ClientID: c.ClientID, Tenant: tenant, Route: route, CreatedAt: now}
-			m.grants[k] = g
-		}
-		g.Status = GrantActive
-		g.SkipPairing = false
-		g.Provenance = GrantProvenance{Method: GrantMethodOperatorTx}
-		g.UpdatedAt = now
-		c.Decision = "approved"
-	} else {
-		c.Decision = "denied"
-	}
-	t := now
-	c.DecidedAt = &t
-	c.DecidedByKeyID = operatorKeyID
-	cp := *c
-	cp.ClientName = cl.Name
-	return &cp, nil
-}
-
-// ConsumeDecidedConsent atomically consumes an approved or denied consent
-// transaction scoped to (tenant, route) so it can complete at most once.
-func (m *MemStore) ConsumeDecidedConsent(challenge, expectedTenant, expectedRoute string) (*Consent, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.consent[challenge]
-	if !ok || c.Tenant != expectedTenant || c.Route != expectedRoute {
-		return nil, fmt.Errorf("authz: unknown consent challenge")
-	}
-	if c.ConsumedAt != nil {
-		return nil, fmt.Errorf("authz: consent challenge already consumed")
-	}
-	if c.Expired() {
-		return nil, fmt.Errorf("authz: consent challenge expired")
-	}
-	if c.Decision != "approved" && c.Decision != "denied" {
-		return nil, fmt.Errorf("authz: consent challenge is still pending operator decision")
-	}
-	now := time.Now().UTC()
-	c.ConsumedAt = &now
-	cp := *c
-	return &cp, nil
-}
-
-// PruneAuthzExpired drops consumed/expired codes, consumed/expired
-// challenges, and revocations past DefaultRevocationRetention.
-func (m *MemStore) PruneAuthzExpired(now time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for code, c := range m.codes {
-		if c.ConsumedAt != nil || now.After(c.ExpiresAt) {
-			delete(m.codes, code)
-		}
-	}
-	for ch, c := range m.consent {
-		if c.ConsumedAt != nil || now.After(c.ExpiresAt) {
-			delete(m.consent, ch)
-		}
-	}
-	for st, tx := range m.oidcTx {
-		if tx.ConsumedAt != nil || now.After(tx.ExpiresAt) {
-			delete(m.oidcTx, st)
-		}
-	}
-	cutoff := now.Add(-DefaultRevocationRetention)
-	for key, at := range m.revocations {
-		if at.Before(cutoff) {
-			delete(m.revocations, key)
-		}
-	}
-	return nil
-}
-
-// RevokeToken durably revokes a token by jti.
-func (m *MemStore) RevokeToken(jti, clientID, tenant, route string) error {
-	if jti == "" {
-		return fmt.Errorf("authz: token jti is required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.revocations == nil {
-		m.revocations = map[string]time.Time{}
-	}
-	m.revocations[revocationKey(jti, tenant, route)] = time.Now()
-	return nil
-}
-
-// BurnToken atomically revokes a token by jti and reports whether THIS
-// call performed the burn. The check and the write share the mutex, so
-// exactly one of several concurrent callers can burn a given token.
-func (m *MemStore) BurnToken(jti, clientID, tenant, route string) (bool, error) {
-	if jti == "" {
-		return false, fmt.Errorf("authz: token jti is required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.revocations == nil {
-		m.revocations = map[string]time.Time{}
-	}
-	key := revocationKey(jti, tenant, route)
-	if _, already := m.revocations[key]; already {
-		return false, nil
-	}
-	m.revocations[key] = time.Now()
-	return true, nil
-}
-
-// IsTokenRevoked reports whether a jti is revoked for this tenant+route.
-func (m *MemStore) IsTokenRevoked(jti, tenant, route string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.revocations[revocationKey(jti, tenant, route)]
-	return ok, nil
-}
-
-func revocationKey(jti, tenant, route string) string {
-	return jti + "\x00" + tenant + "\x00" + route
-}
-
-// CreateConsent stores a one-time consent challenge.
-func (m *MemStore) CreateConsent(c Consent) error {
-	if c.Challenge == "" {
-		return fmt.Errorf("authz: consent challenge is required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.consent == nil {
-		m.consent = map[string]*Consent{}
-	}
-	if _, ok := m.consent[c.Challenge]; ok {
-		return fmt.Errorf("authz: consent challenge collision")
-	}
-	cp := c
-	m.consent[c.Challenge] = &cp
-	return nil
-}
-
-// ConsumeConsent atomically marks a challenge consumed and returns it.
-func (m *MemStore) ConsumeConsent(challenge string) (*Consent, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.consent[challenge]
-	if !ok {
-		return nil, fmt.Errorf("authz: unknown consent challenge")
-	}
-	if c.ConsumedAt != nil {
-		return nil, fmt.Errorf("authz: consent challenge already used")
-	}
-	if c.Expired() {
-		return nil, fmt.Errorf("authz: consent challenge expired")
-	}
-	now := time.Now()
-	c.ConsumedAt = &now
-	cp := *c
-	return &cp, nil
-}
-
 // AuditAuthz records an authorization-plane decision.
 func (m *MemStore) AuditAuthz(actor, tenant, route, clientID, action, result, detail string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.audit = append(m.audit, AuthzAudit{
 		Time: time.Now(), Actor: actor, Tenant: tenant, Route: route,
-		ClientID: clientID, Action: action, Result: result, Detail: detail,
+		ClientID: clientID, Action: action, Result: result, Detail: RedactEnrollmentCap(detail),
 	})
 	return nil
 }
@@ -1216,47 +655,19 @@ func (m *MemStore) ListHostObservations(tenant, route string, limit int) ([]Host
 	return out, nil
 }
 
-// CreateCode stores a code. Codes are single-use and short-lived.
-func (m *MemStore) CreateCode(c Code) error {
-	if c.Code == "" {
-		return fmt.Errorf("authz: code is required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.codes[c.Code]; ok {
-		return fmt.Errorf("authz: code collision")
-	}
-	cp := c
-	m.codes[c.Code] = &cp
-	return nil
-}
+// ErrRefreshReplay reports that an already-rotated or revoked opaque refresh
+// token was replayed and the client's refresh lineage was durably revoked.
+var ErrRefreshReplay = fmt.Errorf("authz: opaque refresh replay detected")
 
-// ConsumeCode atomically marks a code consumed and returns it, scoped to
-// the expected client + tenant + route. The scope check happens before any
-// consumption write, so a foreign route's redemption attempt can neither
-// mint tokens nor destroy another route's pending code. A code can only be
-// consumed once; an expired code is rejected.
-func (m *MemStore) ConsumeCode(code, expectedClient, expectedTenant, expectedRoute string) (*Code, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	c, ok := m.codes[code]
-	if !ok {
-		return nil, fmt.Errorf("authz: unknown authorization code")
-	}
-	if c.ClientID != expectedClient || c.Tenant != expectedTenant || c.Route != expectedRoute {
-		return nil, fmt.Errorf("authz: authorization code is not bound to this client and route")
-	}
-	if c.ConsumedAt != nil {
-		return nil, fmt.Errorf("authz: authorization code already used")
-	}
-	if c.Expired() {
-		return nil, fmt.Errorf("authz: authorization code expired")
-	}
-	now := time.Now()
-	c.ConsumedAt = &now
-	cp := *c
-	return &cp, nil
-}
+// ErrInvalidGrant reports a client-side invalid/expired/revoked grant or
+// credential condition (mapped to HTTP 400 invalid_grant rather than 500).
+var ErrInvalidGrant = fmt.Errorf("authz: invalid grant")
+
+// ErrUnsupportedCredentialMode reports that a client's mode cannot
+// participate in the requested flow (OCL-R28-010): agent-mode identities are
+// never eligible for interactive OAuth authorization, code exchange, or
+// refresh.
+var ErrUnsupportedCredentialMode = fmt.Errorf("authz: unsupported client credential mode")
 
 // MintCode returns a fresh 32-byte URL-safe authorization code.
 func MintCode() (string, error) {
@@ -1291,414 +702,4 @@ func (m *MemStore) SortedGrants() []Grant {
 		return out[i].ClientID < out[j].ClientID
 	})
 	return out
-}
-
-func (m *MemStore) TryRegisterClientWithPendingGrant(c Client, tenant, route string) error {
-	if c.ID == "" {
-		return fmt.Errorf("authz: client id is required")
-	}
-	if tenant == "" || route == "" {
-		return fmt.Errorf("authz: tenant and route are required for pending grant")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.tryRegisterClientLocked(c); err != nil {
-		return err
-	}
-	now := time.Now()
-	cp := Grant{
-		ClientID:  c.ID,
-		Tenant:    tenant,
-		Route:     route,
-		Status:    GrantPending,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	m.grants[grantKey(c.ID, tenant, route)] = &cp
-	return nil
-}
-
-func (m *MemStore) CreateOpaqueRefresh(r OpaqueRefresh) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.opaqueRefresh == nil {
-		m.opaqueRefresh = map[string]*OpaqueRefresh{}
-	}
-	cp := r
-	m.opaqueRefresh[r.TokenHash] = &cp
-	return nil
-}
-
-func (m *MemStore) RotateOpaqueRefresh(oldHash, newHash, clientID, tenant, route string, now time.Time, extendBy time.Duration) (*OpaqueRefresh, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.opaqueRefresh == nil {
-		return nil, fmt.Errorf("authz: opaque refresh not found")
-	}
-	r, ok := m.opaqueRefresh[oldHash]
-	if !ok {
-		return nil, fmt.Errorf("authz: opaque refresh not found")
-	}
-	if r.ClientID != clientID || r.Tenant != tenant || r.Route != route {
-		return nil, fmt.Errorf("authz: opaque refresh binding mismatch")
-	}
-	if r.RevokedAt != nil {
-		// Replay detected: revoke the entire opaque refresh lineage for this client.
-		for _, tok := range m.opaqueRefresh {
-			if tok.ClientID == clientID && tok.Tenant == tenant && tok.Route == route && tok.RevokedAt == nil {
-				t := now
-				tok.RevokedAt = &t
-			}
-		}
-		return nil, fmt.Errorf("authz: opaque refresh replay detected")
-	}
-	if now.After(r.ExpiresAt) || now.After(r.AbsoluteExpiresAt) {
-		return nil, fmt.Errorf("authz: opaque refresh expired")
-	}
-	t := now
-	r.RevokedAt = &t
-	nextExp := now.Add(extendBy)
-	if nextExp.After(r.AbsoluteExpiresAt) {
-		nextExp = r.AbsoluteExpiresAt
-	}
-	next := &OpaqueRefresh{
-		TokenHash:         newHash,
-		ClientID:          clientID,
-		Tenant:            tenant,
-		Route:             route,
-		Scope:             r.Scope,
-		ExpiresAt:         nextExp,
-		AbsoluteExpiresAt: r.AbsoluteExpiresAt,
-		LastUsedAt:        now,
-	}
-	m.opaqueRefresh[newHash] = next
-	cp := *next
-	return &cp, nil
-}
-
-func (m *MemStore) ExtendOpaqueRefresh(tokenHash, clientID, tenant, route string, now time.Time, extendBy time.Duration) (*OpaqueRefresh, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.opaqueRefresh == nil {
-		return nil, fmt.Errorf("authz: opaque refresh not found")
-	}
-	r, ok := m.opaqueRefresh[tokenHash]
-	if !ok || r.RevokedAt != nil {
-		return nil, fmt.Errorf("authz: opaque refresh revoked or not found")
-	}
-	if r.ClientID != clientID || r.Tenant != tenant || r.Route != route {
-		return nil, fmt.Errorf("authz: opaque refresh binding mismatch")
-	}
-	if now.After(r.ExpiresAt) || now.After(r.AbsoluteExpiresAt) {
-		return nil, fmt.Errorf("authz: opaque refresh expired")
-	}
-	nextExp := now.Add(extendBy)
-	if nextExp.After(r.AbsoluteExpiresAt) {
-		nextExp = r.AbsoluteExpiresAt
-	}
-	r.ExpiresAt = nextExp
-	r.LastUsedAt = now
-	cp := *r
-	return &cp, nil
-}
-
-func (m *MemStore) RevokeOpaqueRefresh(tokenHash, tenant, route string, now time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.opaqueRefresh == nil {
-		return nil
-	}
-	if r, ok := m.opaqueRefresh[tokenHash]; ok && r.Tenant == tenant && r.Route == route && r.RevokedAt == nil {
-		t := now
-		r.RevokedAt = &t
-	}
-	return nil
-}
-
-func (m *MemStore) RevokeOpaqueRefreshForClient(clientID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now()
-	for _, r := range m.opaqueRefresh {
-		if r.ClientID == clientID && r.RevokedAt == nil {
-			t := now
-			r.RevokedAt = &t
-		}
-	}
-	return nil
-}
-
-// TryRegisterClientWithTrustPolicy atomically verifies policyID under the
-// store mutex, registers the client, and creates its ACTIVE direct grant.
-func (m *MemStore) TryRegisterClientWithTrustPolicy(c Client, tenant, route, policyID string) error {
-	if c.ID == "" {
-		return fmt.Errorf("authz: client id is required")
-	}
-	if tenant == "" || route == "" || policyID == "" {
-		return ErrTrustPolicyInactive
-	}
-	if c.Tenant != tenant || c.Route != route {
-		return ErrTrustPolicyInactive
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	pol, ok := m.trustPolicies[policyID]
-	if !ok || !pol.Enabled || pol.RevokedAt != nil || pol.TenantID != tenant || pol.RouteID != route {
-		return ErrTrustPolicyInactive
-	}
-	if !ExactRedirectURISetEqual(pol.RedirectURIs, c.RedirectURIs) {
-		return ErrTrustPolicyInactive
-	}
-	if err := m.tryRegisterClientLocked(c); err != nil {
-		return err
-	}
-	now := c.CreatedAt
-	if now.IsZero() {
-		now = time.Now()
-	}
-	m.grants[grantKey(c.ID, tenant, route)] = &Grant{
-		ClientID:    c.ID,
-		Tenant:      tenant,
-		Route:       route,
-		Status:      GrantActive,
-		SkipPairing: true,
-		Provenance: GrantProvenance{
-			Method:        GrantMethodTrustPolicy,
-			TrustPolicyID: policyID,
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
-	}
-	return nil
-}
-
-// CreateTrustPolicy stores a route-scoped exact-redirect trust policy.
-func (m *MemStore) CreateTrustPolicy(p ClientTrustPolicy) error {
-	if p.ID == "" || p.TenantID == "" || p.RouteID == "" {
-		return fmt.Errorf("authz: trust policy requires id, tenant_id, and route_id")
-	}
-	uris, err := ValidateTrustRedirectURIs(p.RedirectURIs)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.trustPolicies == nil {
-		m.trustPolicies = map[string]*ClientTrustPolicy{}
-	}
-	if _, exists := m.trustPolicies[p.ID]; exists {
-		return fmt.Errorf("authz: trust policy %q already exists", p.ID)
-	}
-	cp := p
-	cp.RedirectURIs = uris
-	if cp.CreatedAt.IsZero() {
-		cp.CreatedAt = time.Now().UTC()
-	}
-	m.trustPolicies[p.ID] = &cp
-	return nil
-}
-
-// ListTrustPolicies returns active, unrevoked trust policies for a route.
-func (m *MemStore) ListTrustPolicies(tenant, route string) ([]ClientTrustPolicy, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]ClientTrustPolicy, 0)
-	for _, p := range m.trustPolicies {
-		if p.TenantID == tenant && p.RouteID == route && p.Enabled && p.RevokedAt == nil {
-			cp := *p
-			cp.RedirectURIs = append([]string(nil), p.RedirectURIs...)
-			out = append(out, cp)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].ID < out[j].ID
-		}
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
-	})
-	return out, nil
-}
-
-// RevokeTrustPolicy revokes matching active trust policies by ID or kind, and
-// atomically revokes all grants and opaque refresh tokens derived from those
-// policies while leaving separately authorized grants intact (OCL-006).
-func (m *MemStore) RevokeTrustPolicy(tenant, route, idOrKind string) (int, error) {
-	if idOrKind == "" {
-		return 0, fmt.Errorf("authz: policy id or kind is required")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now().UTC()
-	revokedIDs := map[string]bool{}
-	n := 0
-	for _, p := range m.trustPolicies {
-		if p.TenantID == tenant && p.RouteID == route && p.RevokedAt == nil && (p.ID == idOrKind || p.Kind == idOrKind) {
-			t := now
-			p.Enabled = false
-			p.RevokedAt = &t
-			revokedIDs[p.ID] = true
-			n++
-		}
-	}
-	if len(revokedIDs) > 0 {
-		for _, g := range m.grants {
-			if g.Tenant == tenant && g.Route == route && g.Status != GrantRevoked && revokedIDs[g.Provenance.TrustPolicyID] {
-				g.Status = GrantRevoked
-				g.UpdatedAt = now
-				for _, r := range m.opaqueRefresh {
-					if r.ClientID == g.ClientID && r.Tenant == tenant && r.Route == route && r.RevokedAt == nil {
-						t := now
-						r.RevokedAt = &t
-					}
-				}
-			}
-		}
-	}
-	return n, nil
-}
-
-func visitorPolicyKey(tenant, route string) string {
-	return tenant + "\x00" + route
-}
-
-// SetVisitorAuthPolicy configures or updates the route's visitor auth policy.
-func (m *MemStore) SetVisitorAuthPolicy(p VisitorAuthPolicy) error {
-	clean, err := ValidateVisitorAuthPolicy(p)
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.visitorPolicies == nil {
-		m.visitorPolicies = map[string]*VisitorAuthPolicy{}
-	}
-	key := visitorPolicyKey(clean.TenantID, clean.RouteID)
-	now := time.Now().UTC()
-	var rev int64 = 1
-	if prev, ok := m.visitorPolicies[key]; ok && prev != nil {
-		rev = prev.Revision + 1
-		if clean.Mode == VisitorAuthModeFederated && clean.ClientSecret == "" &&
-			prev.Issuer == clean.Issuer && prev.ClientID == clean.ClientID {
-			clean.ClientSecret = prev.ClientSecret
-		}
-	}
-	if clean.CreatedAt.IsZero() {
-		clean.CreatedAt = now
-	}
-	clean.Revision = rev
-	clean.UpdatedAt = now
-	clean.RevokedAt = nil
-	cp := clean
-	m.visitorPolicies[key] = &cp
-	return nil
-}
-
-// GetVisitorAuthPolicy returns the active, unrevoked visitor auth policy for (tenant, route).
-func (m *MemStore) GetVisitorAuthPolicy(tenant, route string) (*VisitorAuthPolicy, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	p, ok := m.visitorPolicies[visitorPolicyKey(tenant, route)]
-	if !ok || !p.Enabled || p.RevokedAt != nil {
-		return nil, nil
-	}
-	cp := *p
-	cp.AllowedSubjects = append([]string(nil), p.AllowedSubjects...)
-	return &cp, nil
-}
-
-// RevokeVisitorAuthPolicy disables the route's visitor auth policy and
-// atomically revokes dependent federated grants and opaque refresh tokens.
-func (m *MemStore) RevokeVisitorAuthPolicy(tenant, route string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	p, ok := m.visitorPolicies[visitorPolicyKey(tenant, route)]
-	if !ok || p.RevokedAt != nil {
-		return 0, nil
-	}
-	now := time.Now().UTC()
-	t := now
-	p.Enabled = false
-	p.RevokedAt = &t
-	p.UpdatedAt = now
-	for _, g := range m.grants {
-		if g.Tenant == tenant && g.Route == route && g.Status != GrantRevoked && g.Provenance.Method == GrantMethodFederatedOIDC {
-			g.Status = GrantRevoked
-			g.UpdatedAt = now
-			for _, r := range m.opaqueRefresh {
-				if r.ClientID == g.ClientID && r.Tenant == tenant && r.Route == route && r.RevokedAt == nil {
-					rt := now
-					r.RevokedAt = &rt
-				}
-			}
-		}
-	}
-	return 1, nil
-}
-
-func (m *MemStore) CreateOIDCTransaction(tx OIDCTransaction) error {
-	if tx.State == "" || tx.Nonce == "" {
-		return fmt.Errorf("authz: oidc transaction requires state and nonce")
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.oidcTx == nil {
-		m.oidcTx = map[string]*OIDCTransaction{}
-	}
-	if _, dup := m.oidcTx[tx.State]; dup {
-		return fmt.Errorf("authz: oidc transaction state collision")
-	}
-	cp := tx
-	m.oidcTx[tx.State] = &cp
-	return nil
-}
-
-func (m *MemStore) ConsumeOIDCTransaction(state, expectedTenant, expectedRoute string) (*OIDCTransaction, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	tx, ok := m.oidcTx[state]
-	if !ok {
-		return nil, fmt.Errorf("authz: unknown oidc transaction state")
-	}
-	if tx.Tenant != expectedTenant || tx.Route != expectedRoute {
-		return nil, fmt.Errorf("authz: oidc transaction is not bound to this route")
-	}
-	if tx.ConsumedAt != nil {
-		return nil, fmt.Errorf("authz: oidc transaction already consumed")
-	}
-	if tx.Expired() {
-		return nil, fmt.Errorf("authz: oidc transaction expired")
-	}
-	now := time.Now().UTC()
-	tx.ConsumedAt = &now
-	cp := *tx
-	return &cp, nil
-}
-
-func (m *MemStore) CountPendingOIDCTransactions(tenant, route string) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	n := 0
-	for _, tx := range m.oidcTx {
-		if tx.Tenant == tenant && tx.Route == route && tx.ConsumedAt == nil && !tx.Expired() {
-			n++
-		}
-	}
-	return n, nil
-}
-
-// MatchTrustPolicy returns the first active policy on (tenant, route) whose
-// RedirectURIs set exactly equals redirectURIs.
-func (m *MemStore) MatchTrustPolicy(tenant, route string, redirectURIs []string) (*ClientTrustPolicy, error) {
-	policies, err := m.ListTrustPolicies(tenant, route)
-	if err != nil {
-		return nil, err
-	}
-	for i := range policies {
-		if ExactRedirectURISetEqual(policies[i].RedirectURIs, redirectURIs) {
-			cp := policies[i]
-			cp.RedirectURIs = append([]string(nil), policies[i].RedirectURIs...)
-			return &cp, nil
-		}
-	}
-	return nil, nil
 }

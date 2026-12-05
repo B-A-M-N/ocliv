@@ -229,12 +229,14 @@ func TestNonceTableBounded(t *testing.T) {
 // so a table of dead nonces still admits a fresh challenge (no pinning).
 func TestNonceSweepReclaims(t *testing.T) {
 	s, keyID := newLimitServer(t)
+	// Raise per-key cap to test global-cap sweep reclamation specifically.
+	s.nonces.maxPerKey = limits.MaxNonceEntries
 	for i := 0; i < limits.MaxNonceEntries-1; i++ {
 		if w := postChallenge(s, keyID); w.Code != http.StatusOK {
 			t.Fatalf("challenge %d: status %d", i, w.Code)
 		}
 	}
-	if !s.nonces.reserve("expired-test-nonce", time.Now().Add(-time.Hour)) {
+	if !s.nonces.reserve("expired-test-nonce", "other-key", "other-tenant", time.Now().Add(-time.Hour)) {
 		t.Fatal("could not plant expired nonce")
 	}
 	if w := postChallenge(s, keyID); w.Code != http.StatusOK {

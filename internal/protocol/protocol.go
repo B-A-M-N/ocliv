@@ -42,7 +42,35 @@ const (
 	// CapabilityMCPPathIngress is advertised when the relay has a configured
 	// mcpHost and can serve /r/<route-id>/mcp path-based MCP routes.
 	CapabilityMCPPathIngress = "mcp_path_ingress_v1"
+
+	// CapabilityEscapedPathV1 is advertised when the endpoint preserves
+	// raw escaped request paths (such as %2F) across the tunnel.
+	CapabilityEscapedPathV1 = "escaped_path_v1"
+
+	// CapabilityMultiValueHeadersV1 is advertised when the endpoint preserves
+	// ordered multi-value HTTP headers and trailers via HeaderFields.
+	CapabilityMultiValueHeadersV1 = "multi_value_headers_v1"
+
+	// CapabilityTrailersV1 is advertised when the endpoint supports declared
+	// HTTP response trailers via ResponseHead.DeclaredTrailers and EndFrame.TrailerFields.
+	CapabilityTrailersV1 = "trailers_v1"
+
+	// CapabilityRequestTrailersV1 is advertised when the endpoint supports
+	// streaming HTTP request trailers via RequestHead.DeclaredTrailers and
+	// FRequestEnd EndFrame.TrailerFields (OCL-R14-007).
+	CapabilityRequestTrailersV1 = "request_trailers_v1"
 )
+
+// SessionID returns the canonical deterministic session identity for a lease
+// attachment generation (OCL-R21-003). Both relay attachment/inventory
+// producers and publisher correlation consumers use this single authority.
+func SessionID(leaseID string, generation uint64) string {
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" || generation == 0 {
+		return ""
+	}
+	return fmt.Sprintf("sess-%s-g%d", leaseID, generation)
+}
 
 // ParseRevision parses a protocol string of the form "ocliv/<N>" into its
 // positive numeric revision N, avoiding lexical comparison bugs (e.g. ocliv/10 < ocliv/2).
@@ -113,36 +141,51 @@ const (
 	CloseCodeAttachOwnership = 4413
 )
 
+// HeaderField preserves one ordered HTTP header or trailer field value without
+// lossy comma/newline collapsing (OCL-TRANSPORT-002).
+type HeaderField struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 // RequestHead is sent relay -> agent before any stream data (C01: auth and
 // route validation happen before this frame is ever written).
 type RequestHead struct {
-	Type       string            `json:"type"` // "request_head"
-	Proto      string            `json:"proto"`
-	RequestID  string            `json:"request_id"`
-	LeaseID    string            `json:"lease_id"`
-	Generation uint64            `json:"generation"`
-	Method     string            `json:"method"`
-	Path       string            `json:"path"`
-	RawQuery   string            `json:"raw_query"`
-	Headers    map[string]string `json:"headers"`
-	RemoteIP   string            `json:"remote_ip"`
-	PubOrigin  string            `json:"pub_origin"`
-	BodyKnown  bool              `json:"body_known"`
-	BodyLen    int64             `json:"body_len"`
-	UpgradeWS  bool              `json:"upgrade_ws"`
+	Type             string            `json:"type"` // "request_head"
+	Proto            string            `json:"proto"`
+	RequestID        string            `json:"request_id"`
+	LeaseID          string            `json:"lease_id"`
+	Generation       uint64            `json:"generation"`
+	Method           string            `json:"method"`
+	Path             string            `json:"path"`
+	RawPath          string            `json:"raw_path,omitempty"`
+	RawQuery         string            `json:"raw_query"`
+	Headers          map[string]string `json:"headers"`
+	HeaderFields     []HeaderField     `json:"header_fields,omitempty"`
+	DeclaredTrailers []string          `json:"declared_trailers,omitempty"`
+	RemoteIP         string            `json:"remote_ip"`
+	PubOrigin        string            `json:"pub_origin"`
+	BodyKnown        bool              `json:"body_known"`
+	BodyLen          int64             `json:"body_len"`
+	UpgradeWS        bool              `json:"upgrade_ws"`
+	VerifiedSubject  string            `json:"verified_subject,omitempty"`
+	VerifiedRoute    string            `json:"verified_route,omitempty"`
+	VerifiedScopes   []string          `json:"verified_scopes,omitempty"`
 }
 
 // ResponseHead is sent agent -> relay.
 type ResponseHead struct {
-	Type        string            `json:"type"` // "response_head"
-	Proto       string            `json:"proto"`
-	RequestID   string            `json:"request_id"`
-	Status      int               `json:"status"`
-	Headers     map[string]string `json:"headers"`
-	BodyKnown   bool              `json:"body_known"`
-	BodyLen     int64             `json:"body_len"`
-	UpgradeOK   bool              `json:"upgrade_ok"`
-	AcceptValue string            `json:"accept_value,omitempty"`
+	Type             string            `json:"type"` // "response_head"
+	Proto            string            `json:"proto"`
+	RequestID        string            `json:"request_id"`
+	Status           int               `json:"status"`
+	Headers          map[string]string `json:"headers"`
+	HeaderFields     []HeaderField     `json:"header_fields,omitempty"`
+	DeclaredTrailers []string          `json:"declared_trailers,omitempty"`
+	BodyKnown        bool              `json:"body_known"`
+	BodyLen          int64             `json:"body_len"`
+	UpgradeOK        bool              `json:"upgrade_ok"`
+	AcceptValue      string            `json:"accept_value,omitempty"`
 }
 
 // Abort carries a typed cancellation reason both directions (E06).
@@ -157,6 +200,7 @@ type Abort struct {
 type EndFrame struct {
 	Type           string            `json:"type"` // "request_end" | "response_end"
 	Trailers       map[string]string `json:"trailers,omitempty"`
+	TrailerFields  []HeaderField     `json:"trailer_fields,omitempty"`
 	RequestIgnored bool              `json:"request_ignored,omitempty"`
 }
 

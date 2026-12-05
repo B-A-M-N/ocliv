@@ -352,7 +352,7 @@ func TestAuthorizePendingThenActive(t *testing.T) {
 	r2 := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(form.Encode()))
 	r2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	s.ServeConsent(w2, r2)
-	if w2.Code != http.StatusFound {
+	if w2.Code != http.StatusSeeOther {
 		t.Fatalf("consent: status=%d", w2.Code)
 	}
 	loc := w2.Header().Get("Location")

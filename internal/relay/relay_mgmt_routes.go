@@ -16,10 +16,7 @@ package relay
 import (
 	"database/sql"
 	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -28,6 +25,7 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/authz"
 	"github.com/B-A-M-N/ocliv/internal/identity"
 	"github.com/B-A-M-N/ocliv/internal/lease"
+	"github.com/B-A-M-N/ocliv/internal/protocol"
 )
 
 // mcpBaseURL is the single minting point for public route URLs. The
@@ -100,56 +98,8 @@ var errNoPublication = fmt.Errorf("mcp route: no owned publication")
 // authenticated (tenant, key) pair; false means the row is not this
 // caller's, which is a 404, never a disclosure.
 func (s *Server) deletePublicationAtomically(tenant, keyID, routeID string) (bool, int, error) {
-	var retired int64
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	err := withTx(s.db.SQL(), func(tx *sql.Tx) error {
-		res, err := tx.Exec(
-			`DELETE FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=?`,
-			routeID, tenant, keyID)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return errNoPublication
-		}
-		if s.authz == nil {
-			return nil
-		}
-		// The route is gone, so its approvals die with it. Scoped to
-		// (tenant, route): no other route's approvals are touched.
-		ures, err := tx.Exec(
-			`UPDATE authz_grants SET status='revoked', updated_at=?
-			 WHERE tenant_id=? AND route_id=? AND status<>'revoked'`,
-			now, tenant, routeID)
-		if err != nil {
-			return err
-		}
-		retired, _ = ures.RowsAffected()
-		if _, err := tx.Exec(
-			`UPDATE authz_trust_policies SET enabled=0, revoked_at=?
-			 WHERE tenant_id=? AND route_id=? AND (revoked_at IS NULL OR enabled<>0)`,
-			now, tenant, routeID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(
-			`UPDATE authz_visitor_policies SET enabled=0, revoked_at=?, updated_at=?
-			 WHERE tenant_id=? AND route_id=? AND (revoked_at IS NULL OR enabled<>0)`,
-			now, now, tenant, routeID); err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		if err == errNoPublication {
-			return false, 0, nil
-		}
-		return false, 0, err
-	}
-	return true, int(retired), nil
+	deleted, retired, _, err := s.commitPublicationDelete(tenant, keyID, routeID)
+	return deleted, retired, err
 }
 
 // handleAgentPublications serves key-scoped publication management
@@ -194,15 +144,51 @@ func (s *Server) handleAgentPublications(w http.ResponseWriter, r *http.Request)
 			s.serveKeyPublicationVisitorAuthGet(w, tenant, keyID, routeID)
 			return
 		}
+		if routeID, ok := strings.CutSuffix(rest, "/authority-policy"); ok && validRouteID(routeID) {
+			s.serveKeyPublicationAuthorityPolicyGet(w, tenant, keyID, routeID)
+			return
+		}
 		if routeID, ok := strings.CutSuffix(rest, "/observations"); ok && validRouteID(routeID) {
 			s.serveKeyPublicationObservations(w, tenant, keyID, routeID)
 			return
+		}
+		if routeID, ok := strings.CutSuffix(rest, "/authz/enrollments"); ok && validRouteID(routeID) {
+			s.serveKeyPublicationEnrollmentList(w, tenant, keyID, routeID)
+			return
+		}
+		if routeID, ok := strings.CutSuffix(rest, "/authz/agent-credentials"); ok && validRouteID(routeID) {
+			s.serveKeyPublicationAgentCredentialList(w, tenant, keyID, routeID)
+			return
+		}
+		if idx := strings.Index(rest, "/authz/agent-credentials/"); idx > 0 {
+			routeID := rest[:idx]
+			credID := rest[idx+len("/authz/agent-credentials/"):]
+			if validRouteID(routeID) && credID != "" && !strings.Contains(credID, "/") {
+				s.serveKeyPublicationAgentCredentialStatus(w, tenant, keyID, routeID, credID)
+				return
+			}
 		}
 	}
 	if r.Method == http.MethodDelete {
 		if routeID, ok := strings.CutSuffix(rest, "/visitor-auth"); ok && validRouteID(routeID) {
 			s.serveKeyPublicationVisitorAuthRevoke(w, tenant, keyID, routeID)
 			return
+		}
+		if idx := strings.Index(rest, "/authz/agent-credentials/"); idx > 0 {
+			routeID := rest[:idx]
+			credID := rest[idx+len("/authz/agent-credentials/"):]
+			if validRouteID(routeID) && credID != "" && !strings.Contains(credID, "/") {
+				s.serveKeyPublicationAgentCredentialRevoke(w, tenant, keyID, routeID, credID)
+				return
+			}
+		}
+		if idx := strings.Index(rest, "/authz/enrollments/"); idx > 0 {
+			routeID := rest[:idx]
+			enrID := rest[idx+len("/authz/enrollments/"):]
+			if validRouteID(routeID) && enrID != "" && !strings.Contains(enrID, "/") {
+				s.serveKeyPublicationEnrollmentRevoke(w, tenant, keyID, routeID, enrID)
+				return
+			}
 		}
 		if idx := strings.Index(rest, "/trust/"); idx > 0 {
 			routeID := rest[:idx]
@@ -218,11 +204,37 @@ func (s *Server) handleAgentPublications(w http.ResponseWriter, r *http.Request)
 			s.serveKeyPublicationVisitorAuthSet(w, r, tenant, keyID, routeID)
 			return
 		}
+		if routeID, ok := strings.CutSuffix(rest, "/authority-policy"); ok && validRouteID(routeID) {
+			s.serveKeyPublicationAuthorityPolicySet(w, r, tenant, keyID, routeID)
+			return
+		}
+		if idx := strings.Index(rest, "/authz/grants/"); idx > 0 {
+			routeID := rest[:idx]
+			tail := rest[idx+len("/authz/grants/"):]
+			if clientID, ok := strings.CutSuffix(tail, "/scopes"); ok && validRouteID(routeID) && clientID != "" && !strings.Contains(clientID, "/") {
+				s.serveKeyPublicationGrantScopesSet(w, r, tenant, keyID, routeID, clientID)
+				return
+			}
+		}
 	}
 	if r.Method == http.MethodPost {
 		if routeID, ok := strings.CutSuffix(rest, "/trust"); ok && validRouteID(routeID) {
 			s.serveKeyPublicationTrustAdd(w, r, tenant, keyID, routeID)
 			return
+		}
+		if routeID, ok := strings.CutSuffix(rest, "/authz/agent-credentials"); ok && validRouteID(routeID) {
+			s.serveKeyPublicationAgentCredentialCreate(w, r, tenant, keyID, routeID)
+			return
+		}
+		if idx := strings.Index(rest, "/authz/agent-credentials/"); idx > 0 {
+			routeID := rest[:idx]
+			tail := rest[idx+len("/authz/agent-credentials/"):]
+			if validRouteID(routeID) {
+				if credID, ok := strings.CutSuffix(tail, "/rotate"); ok && credID != "" && !strings.Contains(credID, "/") {
+					s.serveKeyPublicationAgentCredentialRotate(w, r, tenant, keyID, routeID, credID)
+					return
+				}
+			}
 		}
 		if routeID, ok := strings.CutSuffix(rest, "/disable"); ok && validRouteID(routeID) {
 			s.serveKeyPublicationDesiredState(w, tenant, keyID, routeID, false)
@@ -235,6 +247,20 @@ func (s *Server) handleAgentPublications(w http.ResponseWriter, r *http.Request)
 		if routeID, ok := strings.CutSuffix(rest, "/authz/register"); ok && validRouteID(routeID) {
 			s.serveKeyPublicationAuthzRegister(w, r, tenant, keyID, routeID)
 			return
+		}
+		if routeID, ok := strings.CutSuffix(rest, "/authz/enrollments"); ok && validRouteID(routeID) {
+			s.serveKeyPublicationEnrollmentCreate(w, r, tenant, keyID, routeID)
+			return
+		}
+		if idx := strings.Index(rest, "/authz/enrollments/"); idx > 0 {
+			routeID := rest[:idx]
+			tail := rest[idx+len("/authz/enrollments/"):]
+			if validRouteID(routeID) {
+				if enrID, ok := strings.CutSuffix(tail, "/reauthorize"); ok && enrID != "" && !strings.Contains(enrID, "/") {
+					s.serveKeyPublicationEnrollmentReauthorize(w, r, tenant, keyID, routeID, enrID)
+					return
+				}
+			}
 		}
 		if routeID, ok := strings.CutSuffix(rest, "/authz/diagnostic-token"); ok && validRouteID(routeID) {
 			s.serveKeyPublicationAuthzDiagnosticToken(w, tenant, keyID, routeID)
@@ -327,6 +353,17 @@ func (s *Server) handleAgentPublications(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+// PublicationSessionEvidence exposes the minimum live authenticated session
+// identity needed for publisher status probes to correlate local attachment
+// receipts against the relay's currently live session (OCL-R19-008, OCL-R20-006).
+type PublicationSessionEvidence struct {
+	LeaseID     string `json:"lease_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Generation  uint64 `json:"generation,omitempty"`
+	AgentKeyID  string `json:"agent_key_id,omitempty"`
+	SessionLive bool   `json:"session_live"`
+}
+
 type agentPublicationView struct {
 	RouteID          string                         `json:"route_id"`
 	Host             string                         `json:"external_host,omitempty"`
@@ -342,6 +379,7 @@ type agentPublicationView struct {
 	StateGeneration  int64                          `json:"state_generation"`
 	LeaseState       *string                        `json:"lease_state"`
 	SessionLive      bool                           `json:"session_live"`
+	SessionEvidence  *PublicationSessionEvidence    `json:"session_evidence,omitempty"`
 	HostBinding      string                         `json:"host_binding"`
 	Admission        string                         `json:"admission"`
 	AdmissionReason  string                         `json:"admission_reason"`
@@ -388,6 +426,8 @@ func (s *Server) enrichAgentPublication(tenant, keyID string, p *agentPublicatio
 
 	var leaseStatus, leaseMode, leaseTenant, leaseKey string
 	var generation uint64
+	var publisherGeneration uint64
+	var publisherLeaseID string
 	var expiresAt sql.NullString
 	leaseExists := false
 	if p.LeaseID != nil && *p.LeaseID != "" {
@@ -397,10 +437,19 @@ func (s *Server) enrichAgentPublication(tenant, keyID string, p *agentPublicatio
 		).Scan(&leaseStatus, &leaseMode, &leaseTenant, &leaseKey, &generation, &expiresAt)
 		switch {
 		case err == nil:
+			publisherGeneration = generation
 			leaseExists = true
 			p.LeaseState = &leaseStatus
 			if session, live := s.liveSession(*p.LeaseID); live && session.Generation == generation {
 				p.SessionLive = true
+				publisherLeaseID = session.LeaseID
+				p.SessionEvidence = &PublicationSessionEvidence{
+					LeaseID:     session.LeaseID,
+					SessionID:   protocol.SessionID(session.LeaseID, session.Generation),
+					Generation:  session.Generation,
+					AgentKeyID:  session.KeyID,
+					SessionLive: true,
+				}
 			}
 		case err == sql.ErrNoRows:
 			missing := "MISSING"
@@ -467,6 +516,9 @@ func (s *Server) enrichAgentPublication(tenant, keyID string, p *agentPublicatio
 				RouteID:               p.RouteID,
 				CanonicalURL:          routeURLFor(s.mcpHost, s.mcpPort, p.RouteID),
 				PublicationGeneration: p.StateGeneration,
+				PublisherGeneration:   publisherGeneration,
+				PublisherLeaseID:      publisherLeaseID,
+				PublisherUnavailable:  !p.SessionLive,
 				MaxAge:                authz.DefaultObservationMaxAge,
 			})
 			p.HostVerification = &summary
@@ -491,10 +543,16 @@ func (s *Server) serveKeyPublicationObservations(w http.ResponseWriter, tenant, 
 	} else {
 		summary = authz.SummarizeHostObservations(pub.Admission == "READY", pub.Admission == "READY" && pub.Profile == ingressProfileManaged, nil)
 	}
+	// OCL-CLOSE-003: the lifecycle projection needs per-observation records
+	// Lifecycle projections consume only observations eligible for current
+	// readiness. Keep the raw bounded window separately for historical review.
+	recent, _ := s.authz.Store().ListHostObservations(tenant, routeID, 50)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":     routeID,
-		"tenant_id":    tenant,
-		"verification": summary,
+		"route_id":            routeID,
+		"tenant_id":           tenant,
+		"verification":        summary,
+		"observations":        summary.Observations,
+		"recent_observations": recent,
 	})
 }
 
@@ -575,801 +633,19 @@ func (s *Server) serveKeyPublications(w http.ResponseWriter, tenant, keyID strin
 	writeJSON(w, http.StatusOK, map[string]any{"publications": out})
 }
 
-// serveKeyPublicationDesiredState atomically updates desired_enabled with a
-// monotonic state_generation increment. When disabling, any bound lease is
-// closed and its live session is evicted immediately so forwarding ceases
-// even before the publisher exits.
+// serveKeyPublicationDesiredState delegates publication enable/disable to the
+// canonical publication authority mutation boundary (ARCH-008).
 func (s *Server) serveKeyPublicationDesiredState(w http.ResponseWriter, tenant, keyID, routeID string, enabled bool) {
-	desiredInt := 0
-	if enabled {
-		desiredInt = 1
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	var boundLease sql.NullString
-	var stateGen int64
-	var notFound, revoked bool
-	err := withTx(s.db.SQL(), func(tx *sql.Tx) error {
-		var rev *string
-		err := tx.QueryRow(
-			`SELECT lease_id, revoked_at, state_generation FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=?`,
-			routeID, tenant, keyID,
-		).Scan(&boundLease, &rev, &stateGen)
-		if err == sql.ErrNoRows {
-			notFound = true
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if rev != nil {
-			revoked = true
-			return nil
-		}
-		res, err := tx.Exec(
-			`UPDATE mcp_publications SET desired_enabled=?, state_generation=state_generation+1, updated_at=?
-			 WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL AND state_generation=?`,
-			desiredInt, now, routeID, tenant, keyID, stateGen,
-		)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n != 1 {
-			return fmt.Errorf("concurrent state update")
-		}
-		stateGen++
-		if !enabled && boundLease.Valid && boundLease.String != "" {
-			if _, err := tx.Exec(
-				`UPDATE leases SET status=?, expires_at=COALESCE(expires_at, ?) WHERE id=? AND tenant_id=? AND agent_key_id=? AND status=?`,
-				lease.StateClosed, now, boundLease.String, tenant, keyID, lease.StateActive,
-			); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	res, err := s.commitPublicationDesiredState(tenant, keyID, routeID, enabled)
 	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeAuthorityOpError(w, err)
 		return
-	}
-	if notFound {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	if revoked {
-		http.Error(w, "publication revoked", http.StatusConflict)
-		return
-	}
-	if !enabled && boundLease.Valid && boundLease.String != "" {
-		s.evictLease(boundLease.String)
-	}
-	action := "mcp-route-disable"
-	if enabled {
-		action = "mcp-route-enable"
-	}
-	s.db.AuditKey("agent", tenant, keyID, boundLease.String, action, "ok", "route "+routeID)
-	sessionLive := false
-	if boundLease.Valid && boundLease.String != "" {
-		_, sessionLive = s.liveSession(boundLease.String)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":         routeID,
-		"desired_enabled":  enabled,
-		"state_generation": stateGen,
-		"session_live":     sessionLive,
-	})
-}
-
-func (s *Server) serveKeyPublicationAuthzClients(w http.ResponseWriter, tenant, keyID, routeID string) {
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=?`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	type authorizedClientView struct {
-		ClientID      string   `json:"client_id"`
-		ClientName    string   `json:"client_name"`
-		AuthMethod    string   `json:"auth_method"`
-		Status        string   `json:"status"`
-		PublicationID string   `json:"publication_id"`
-		RedirectURIs  []string `json:"redirect_uris"`
-		AuthorizedAt  string   `json:"authorized_at"`
-		UpdatedAt     string   `json:"updated_at"`
-		RevokedAt     *string  `json:"revoked_at,omitempty"`
-		TrustPolicyID string   `json:"trust_policy_id,omitempty"`
-		OwnerIssuer   string   `json:"owner_issuer,omitempty"`
-		OwnerSubject  string   `json:"owner_subject,omitempty"`
-	}
-	clients := []authorizedClientView{}
-	if s.authz != nil {
-		rows, err := s.db.SQL().Query(
-			`SELECT c.id, COALESCE(c.name, ''), COALESCE(c.redirect_uris, '[]'),
-			        COALESCE(g.status, 'pending'), COALESCE(g.auth_method, ''),
-			        COALESCE(g.created_at, c.created_at), COALESCE(g.updated_at, c.created_at),
-			        c.revoked_at, COALESCE(g.trust_policy_id, ''),
-			        COALESCE(g.owner_issuer, ''), COALESCE(g.owner_subject, '')
-			 FROM authz_clients c
-			 LEFT JOIN authz_grants g ON g.client_id=c.id AND g.tenant_id=c.tenant_id AND g.route_id=c.route_id
-			 WHERE c.tenant_id=? AND c.route_id=?
-			 ORDER BY COALESCE(g.updated_at, c.created_at) DESC`,
-			tenant, routeID,
-		)
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var v authorizedClientView
-			var redirectsJSON string
-			var revokedAt sql.NullString
-			if err := rows.Scan(
-				&v.ClientID, &v.ClientName, &redirectsJSON,
-				&v.Status, &v.AuthMethod,
-				&v.AuthorizedAt, &v.UpdatedAt,
-				&revokedAt, &v.TrustPolicyID,
-				&v.OwnerIssuer, &v.OwnerSubject,
-			); err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			v.PublicationID = routeID
-			if revokedAt.Valid {
-				s := revokedAt.String
-				v.RevokedAt = &s
-				v.Status = "revoked"
-			}
-			if v.AuthMethod == "" {
-				v.AuthMethod = "native"
-			}
-			_ = json.Unmarshal([]byte(redirectsJSON), &v.RedirectURIs)
-			if v.RedirectURIs == nil {
-				v.RedirectURIs = []string{}
-			}
-			clients = append(clients, v)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"publication_id": routeID,
-		"clients":        clients,
-	})
-}
-
-func (s *Server) serveKeyPublicationAuthzPending(w http.ResponseWriter, tenant, keyID, routeID string) {
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	type pendingClient struct {
-		ClientID     string `json:"client_id"`
-		Name         string `json:"name"`
-		RedirectURIs string `json:"redirect_uris"`
-		Status       string `json:"status"`
-		CreatedAt    string `json:"created_at"`
-	}
-	out := []pendingClient{}
-	if s.authz != nil {
-		rows, err := s.db.SQL().Query(
-			`SELECT c.id, c.name, c.redirect_uris, COALESCE(g.status, 'pending'), c.created_at
-			 FROM authz_clients c
-			 LEFT JOIN authz_grants g ON g.client_id=c.id AND g.tenant_id=c.tenant_id AND g.route_id=c.route_id
-			 WHERE c.tenant_id=? AND c.route_id=? AND c.revoked_at IS NULL
-			   AND (g.status IS NULL OR g.status='pending')
-			 ORDER BY c.created_at DESC`,
-			tenant, routeID,
-		)
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var p pendingClient
-			if err := rows.Scan(&p.ClientID, &p.Name, &p.RedirectURIs, &p.Status, &p.CreatedAt); err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			out = append(out, p)
-		}
-	}
-	type pendingConsentView struct {
-		Challenge   string    `json:"challenge"`
-		ClientID    string    `json:"client_id"`
-		ClientName  string    `json:"client_name,omitempty"`
-		RedirectURI string    `json:"redirect_uri"`
-		Scope       string    `json:"scope,omitempty"`
-		ExpiresAt   time.Time `json:"expires_at"`
-	}
-	pendingTx := []pendingConsentView{}
-	if s.authz != nil {
-		if list, lerr := s.authz.Store().ListPendingConsents(tenant, routeID); lerr == nil {
-			for _, c := range list {
-				pendingTx = append(pendingTx, pendingConsentView{
-					Challenge:   c.Challenge,
-					ClientID:    c.ClientID,
-					ClientName:  c.ClientName,
-					RedirectURI: c.RedirectURI,
-					Scope:       c.Scope,
-					ExpiresAt:   c.ExpiresAt,
-				})
-			}
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":             routeID,
-		"tenant_id":            tenant,
-		"pending":              out,
-		"pending_transactions": pendingTx,
-	})
-}
-
-func redactChallengeForLog(ch string) string {
-	if len(ch) <= 8 {
-		return "[redacted]"
-	}
-	return ch[:4] + "…" + ch[len(ch)-4:]
-}
-
-func (s *Server) serveKeyPublicationAuthzConsentDecide(w http.ResponseWriter, tenant, keyID, routeID, challenge string, approve bool) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	cons, err := s.authz.Store().DecideConsentTransaction(challenge, tenant, routeID, keyID, approve)
-	if err != nil {
-		if errors.Is(err, authz.ErrFederatedPolicyRequired) {
-			http.Error(w, err.Error(), http.StatusConflict)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	action := "authz-consent-deny"
-	if approve {
-		action = "authz-consent-approve"
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", action, "ok", "tx "+redactChallengeForLog(challenge)+" client "+cons.ClientID+" route "+routeID)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":    routeID,
-		"tenant_id":   tenant,
-		"challenge":   cons.Challenge,
-		"client_id":   cons.ClientID,
-		"client_name": cons.ClientName,
-		"decision":    cons.Decision,
-		"status":      cons.Decision,
-	})
-}
-
-func (s *Server) serveKeyPublicationAuthzApprove(w http.ResponseWriter, r *http.Request, tenant, keyID, routeID, clientID string, directPath bool) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	direct := directPath
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	c, err := s.authz.Store().GetClient(clientID)
-	if err != nil || c == nil || c.RevokedAt != nil || c.Tenant != tenant {
-		http.Error(w, "unknown client", http.StatusNotFound)
-		return
-	}
-	if c.Route != routeID {
-		if !direct {
-			http.Error(w, "unknown client", http.StatusNotFound)
-			return
-		}
-		var originOwner string
-		if err := s.db.SQL().QueryRow(
-			`SELECT owner_key_id FROM mcp_publications WHERE route_id=? AND tenant_id=?`,
-			c.Route, tenant,
-		).Scan(&originOwner); err != nil || originOwner != keyID {
-			http.Error(w, "unknown client", http.StatusNotFound)
-			return
-		}
-	}
-	if direct {
-		if err := s.authz.Store().ApproveGrantDirect(clientID, tenant, routeID); err != nil {
-			if errors.Is(err, authz.ErrFederatedPolicyRequired) {
-				http.Error(w, err.Error(), http.StatusConflict)
-				return
-			}
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		s.db.AuditKey("agent", tenant, keyID, "", "authz-approve", "ok", "direct client "+clientID+" route "+routeID)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"route_id":  routeID,
-			"tenant_id": tenant,
-			"client_id": clientID,
-			"direct":    true,
-			"status":    "approved",
-		})
-		return
-	}
-	secret, err := authz.MintPairingSecret()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if err := s.authz.Store().ApproveGrantWithPairingSecret(clientID, tenant, routeID, secret, authz.DefaultPairingTTL); err != nil {
-		if errors.Is(err, authz.ErrFederatedPolicyRequired) {
-			http.Error(w, err.Error(), http.StatusConflict)
-			return
-		}
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-approve", "ok", "client "+clientID+" route "+routeID)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":       routeID,
-		"tenant_id":      tenant,
-		"client_id":      clientID,
-		"pairing_secret": secret,
-		"status":         "approved",
-	})
-}
-
-func (s *Server) serveKeyPublicationAuthzRegister(w http.ResponseWriter, r *http.Request, tenant, keyID, routeID string) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	var req struct {
-		Name          string   `json:"name"`
-		RedirectURIs  []string `json:"redirect_uris"`
-		RefreshPolicy string   `json:"refresh_policy"`
-		Approve       bool     `json:"approve"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-	if len(req.RedirectURIs) == 0 {
-		http.Error(w, "redirect_uris required", http.StatusBadRequest)
-		return
-	}
-	for _, uri := range req.RedirectURIs {
-		if err := authz.ValidateRedirectURI(uri, req.RedirectURIs); err != nil {
-			http.Error(w, "invalid redirect_uri: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-	if req.RefreshPolicy != "" && req.RefreshPolicy != "google_confidential" {
-		http.Error(w, "invalid refresh_policy", http.StatusBadRequest)
-		return
-	}
-	clientID, err := authz.MintClientID()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	secret, err := authz.MintPairingSecret()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	now := time.Now().UTC()
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = "Remote Managed Client"
-	}
-	c := authz.Client{
-		ID:               clientID,
-		Name:             name,
-		RedirectURIs:     req.RedirectURIs,
-		CreatedAt:        now,
-		Tenant:           tenant,
-		Route:            routeID,
-		ClientMode:       "confidential",
-		ClientSecretHash: authz.HashSecret(secret),
-		RefreshPolicy:    req.RefreshPolicy,
-	}
-	if err := s.authz.Store().TryRegisterClientWithPendingGrant(c, tenant, routeID); err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	status := "pending"
-	if req.Approve {
-		if err := s.authz.Store().ApproveGrantDirect(clientID, tenant, routeID); err != nil {
-			_ = s.authz.Store().RevokeClient(clientID)
-			if errors.Is(err, authz.ErrFederatedPolicyRequired) {
-				http.Error(w, err.Error(), http.StatusConflict)
-				return
-			}
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		status = "approved"
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-register", "ok", "client "+clientID+" route "+routeID+" status "+status)
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"route_id":       routeID,
-		"tenant_id":      tenant,
-		"client_id":      clientID,
-		"client_secret":  secret,
-		"refresh_policy": req.RefreshPolicy,
-		"status":         status,
-	})
-}
-
-// serveKeyPublicationAuthzDiagnosticToken mints a short-lived (60s), single-route,
-// synthetic-tagged diagnostic bearer token exclusively for the route's Ed25519-signed
-// publisher key so native MCP/Events verification can exercise the real public OAuth
-// path without requiring operator token files or creating persistent visitor grants.
-func (s *Server) serveKeyPublicationAuthzDiagnosticToken(w http.ResponseWriter, tenant, keyID, routeID string) {
-	if s.authz == nil || s.authz.issuer == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	jti, err := authz.MintClientID()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	routeURL := routeURLFor(s.mcpHost, s.mcpPort, routeID)
-	issuerURL := issuerURLFor(s.mcpHost, s.mcpPort, routeID)
-	exp := time.Now().UTC().Add(60 * time.Second)
-	tok, err := s.authz.issuer.Mint(authz.TokenClaims{
-		Issuer:    issuerURL,
-		Subject:   authz.DiagnosticProbeSubject,
-		Audience:  routeURL,
-		Tenant:    tenant,
-		Route:     routeID,
-		Scope:     "mcp:tools",
-		ID:        "diag_" + jti,
-		Expiry:    exp.Unix(),
-		TokenType: "diagnostic",
-	})
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-diagnostic-token", "ok", "route "+routeID+" ttl=60s")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":     routeID,
-		"access_token": tok,
-		"token_type":   "Bearer",
-		"expires_at":   exp.Format(time.RFC3339),
-		"synthetic":    true,
-	})
-}
-
-func (s *Server) serveKeyPublicationTrustList(w http.ResponseWriter, tenant, keyID, routeID string) {
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	policies := []authz.ClientTrustPolicy{}
-	if s.authz != nil {
-		list, err := s.authz.Store().ListTrustPolicies(tenant, routeID)
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		policies = list
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":  routeID,
-		"tenant_id": tenant,
-		"policies":  policies,
-	})
-}
-
-func (s *Server) serveKeyPublicationTrustAdd(w http.ResponseWriter, r *http.Request, tenant, keyID, routeID string) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	var req struct {
-		Kind         string   `json:"kind"`
-		RedirectURIs []string `json:"redirect_uris"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-	kind := strings.ToLower(strings.TrimSpace(req.Kind))
-	uris := req.RedirectURIs
-	if len(uris) == 0 {
-		if kind == "" {
-			http.Error(w, "kind or redirect_uris required", http.StatusBadRequest)
-			return
-		}
-		preset, ok := authz.LookupTrustPreset(kind)
-		if !ok {
-			http.Error(w, "unknown trust preset: "+kind, http.StatusBadRequest)
-			return
-		}
-		kind = preset.Kind
-		uris = preset.RedirectURIs
-	} else {
-		if kind == "" {
-			kind = "custom"
-		}
-	}
-	cleanURIs, err := authz.ValidateTrustRedirectURIs(uris)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	// Idempotent: if an active policy on this route already pins the exact same
-	// URI set, return it without duplicating rows.
-	if existing, err := s.authz.Store().MatchTrustPolicy(tenant, routeID, cleanURIs); err == nil && existing != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"route_id":  routeID,
-			"tenant_id": tenant,
-			"policy":    existing,
-			"status":    "existing",
-		})
-		return
-	}
-	polID, err := authz.MintTrustPolicyID()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	pol := authz.ClientTrustPolicy{
-		ID:           polID,
-		TenantID:     tenant,
-		RouteID:      routeID,
-		OwnerKeyID:   keyID,
-		Kind:         kind,
-		RedirectURIs: cleanURIs,
-		Enabled:      true,
-		CreatedAt:    time.Now().UTC(),
-	}
-	if err := s.authz.Store().CreateTrustPolicy(pol); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-trust-add", "ok",
-		"policy "+pol.ID+" kind "+pol.Kind+" route "+routeID)
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"route_id":  routeID,
-		"tenant_id": tenant,
-		"policy":    pol,
-		"status":    "created",
-	})
-}
-
-func (s *Server) serveKeyPublicationTrustRevoke(w http.ResponseWriter, tenant, keyID, routeID, idOrKind string) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	n, err := s.authz.Store().RevokeTrustPolicy(tenant, routeID, strings.TrimSpace(idOrKind))
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if n == 0 {
-		http.Error(w, "unknown trust policy", http.StatusNotFound)
-		return
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-trust-revoke", "ok",
-		"target "+idOrKind+" route "+routeID+" revoked="+itoa(uint64(n)))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":  routeID,
-		"tenant_id": tenant,
-		"revoked":   n,
-		"status":    "revoked",
-	})
-}
-
-func (s *Server) serveKeyPublicationVisitorAuthGet(w http.ResponseWriter, tenant, keyID, routeID string) {
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	pol, err := s.authz.Store().GetVisitorAuthPolicy(tenant, routeID)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if pol == nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"route_id":  routeID,
-			"tenant_id": tenant,
-			"policy":    nil,
-		})
-		return
-	}
-	redacted := pol.Redacted()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":  routeID,
-		"tenant_id": tenant,
-		"policy":    redacted,
-	})
-}
-
-func (s *Server) serveKeyPublicationVisitorAuthSet(w http.ResponseWriter, r *http.Request, tenant, keyID, routeID string) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	var req struct {
-		Mode            string   `json:"mode"`
-		Issuer          string   `json:"issuer"`
-		ClientID        string   `json:"client_id"`
-		ClientSecret    string   `json:"client_secret"`
-		AllowedSubjects []string `json:"allowed_subjects"`
-		ClientPolicy    string   `json:"client_policy"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-	pol := authz.VisitorAuthPolicy{
-		TenantID:        tenant,
-		RouteID:         routeID,
-		Mode:            req.Mode,
-		Issuer:          req.Issuer,
-		ClientID:        req.ClientID,
-		ClientSecret:    req.ClientSecret,
-		AllowedSubjects: req.AllowedSubjects,
-		ClientPolicy:    req.ClientPolicy,
-		Enabled:         true,
-	}
-	if err := s.authz.Store().SetVisitorAuthPolicy(pol); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	saved, _ := s.authz.Store().GetVisitorAuthPolicy(tenant, routeID)
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-visitor-policy-set", "ok",
-		"mode="+pol.Mode+" issuer="+pol.Issuer+" route="+routeID)
-	var outPol any
-	if saved != nil {
-		r := saved.Redacted()
-		outPol = r
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":  routeID,
-		"tenant_id": tenant,
-		"policy":    outPol,
-		"status":    "configured",
-	})
-}
-
-func (s *Server) serveKeyPublicationVisitorAuthRevoke(w http.ResponseWriter, tenant, keyID, routeID string) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	n, err := s.authz.Store().RevokeVisitorAuthPolicy(tenant, routeID)
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if n == 0 {
-		http.Error(w, "no active visitor auth policy", http.StatusNotFound)
-		return
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-visitor-policy-revoke", "ok", "route "+routeID)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":  routeID,
-		"tenant_id": tenant,
-		"revoked":   n,
-		"status":    "revoked",
-	})
-}
-
-func (s *Server) serveKeyPublicationAuthzRevoke(w http.ResponseWriter, tenant, keyID, routeID, clientID string) {
-	if s.authz == nil {
-		http.Error(w, "managed authz unavailable", http.StatusConflict)
-		return
-	}
-	var exists int
-	if err := s.db.SQL().QueryRow(
-		`SELECT 1 FROM mcp_publications WHERE route_id=? AND tenant_id=? AND owner_key_id=? AND revoked_at IS NULL`,
-		routeID, tenant, keyID,
-	).Scan(&exists); err != nil {
-		http.Error(w, "unknown route", http.StatusNotFound)
-		return
-	}
-	c, err := s.authz.Store().GetClient(clientID)
-	if err != nil || c == nil || c.Tenant != tenant || c.Route != routeID {
-		http.Error(w, "unknown client", http.StatusNotFound)
-		return
-	}
-	if err := s.authz.Store().RevokeOpaqueRefreshForClient(clientID); err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if err := s.authz.Store().RevokeGrant(clientID, tenant, routeID); err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if err := s.authz.Store().RevokeClient(clientID); err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	s.db.AuditKey("agent", tenant, keyID, "", "authz-revoke", "ok", "client "+clientID+" route "+routeID)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"route_id":  routeID,
-		"tenant_id": tenant,
-		"client_id": clientID,
-		"status":    "revoked",
+		"route_id":         res.RouteID,
+		"desired_enabled":  res.DesiredEnabled,
+		"state_generation": res.StateGeneration,
+		"session_live":     res.SessionLive,
 	})
 }
 

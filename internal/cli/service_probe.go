@@ -11,6 +11,7 @@ import (
 
 	"github.com/B-A-M-N/ocliv/internal/config"
 	"github.com/B-A-M-N/ocliv/internal/identity"
+	"github.com/B-A-M-N/ocliv/internal/protocol"
 )
 
 // ServiceLayers reports the independent, evidence-backed health of each
@@ -30,38 +31,53 @@ type ServiceLayers struct {
 
 // ServiceStatusReport is the structured diagnostic output for `ocliv service status --json`.
 type ServiceStatusReport struct {
-	Name                 string                       `json:"name"`
-	ServiceID            string                       `json:"service_id,omitempty"`
-	Type                 string                       `json:"type"`
-	Profile              string                       `json:"profile"`
-	BackendMode          string                       `json:"backend_mode"`
-	DesiredState         string                       `json:"desired_state"`
-	Revision             int64                        `json:"revision"`
-	StateGeneration      int64                        `json:"state_generation,omitempty"`
-	State                string                       `json:"state"`
-	Health               string                       `json:"health"`
-	RunningNow           bool                         `json:"running_now"`
-	ProcessState         string                       `json:"process_state"`
-	UnitEnabled          bool                         `json:"unit_enabled"`
-	BackendUnitState     string                       `json:"backend_unit_state,omitempty"`
-	RelayState           string                       `json:"relay_state"`
-	PublicationID        string                       `json:"publication_id,omitempty"`
-	LeaseID              string                       `json:"lease_id,omitempty"`
-	PublicURL            string                       `json:"public_url,omitempty"`
-	AuthProfile          string                       `json:"auth_profile"`
-	BackendAvailable     bool                         `json:"backend_available"`
-	BackendDetail        string                       `json:"backend_detail,omitempty"`
-	PublicTransport      bool                         `json:"public_transport"`
-	PublicVerified       bool                         `json:"public_verified"`
-	VerificationLevel    string                       `json:"verification_level,omitempty"`
-	VerificationEvidence *config.VerificationEvidence `json:"verification_evidence,omitempty"`
-	IngressReady         bool                         `json:"ingress_ready"`
-	IngressDetail        string                       `json:"ingress_detail,omitempty"`
-	Layers               ServiceLayers                `json:"layers"`
-	LastVerifiedAt       string                       `json:"last_verified_at,omitempty"`
-	LastFailure          string                       `json:"last_failure,omitempty"`
-	LastRecoveryAction   string                       `json:"last_recovery_action,omitempty"`
-	Reconcile            *config.ReconcileStatus      `json:"reconcile,omitempty"`
+	Name                     string                       `json:"name"`
+	ServiceID                string                       `json:"service_id,omitempty"`
+	Type                     string                       `json:"type"`
+	Profile                  string                       `json:"profile"`
+	BackendMode              string                       `json:"backend_mode"`
+	DesiredState             string                       `json:"desired_state"`
+	Revision                 int64                        `json:"revision"`
+	StateGeneration          int64                        `json:"state_generation,omitempty"`
+	DesiredConfigGeneration  int64                        `json:"desired_config_generation,omitempty"`
+	AppliedConfigGeneration  int64                        `json:"applied_config_generation,omitempty"`
+	ObservedConfigGeneration int64                        `json:"observed_config_generation,omitempty"`
+	CurrentRuntimeVerified   bool                         `json:"current_runtime_verified"`
+	State                    string                       `json:"state"`
+	Health                   string                       `json:"health"`
+	RunningNow               bool                         `json:"running_now"`
+	ProcessState             string                       `json:"process_state"`
+	PublisherPID             int                          `json:"publisher_pid,omitempty"`
+	PublisherInvocationID    string                       `json:"publisher_invocation_id,omitempty"`
+	UnitEnabled              bool                         `json:"unit_enabled"`
+	BackendUnitState         string                       `json:"backend_unit_state,omitempty"`
+	BackendPID               int                          `json:"backend_pid,omitempty"`
+	BackendInvocationID      string                       `json:"backend_invocation_id,omitempty"`
+	ObservedKeyID            string                       `json:"observed_key_id,omitempty"`
+	PublicationOwnerKeyID    string                       `json:"publication_owner_key_id,omitempty"`
+	AuthenticatedKeyID       string                       `json:"authenticated_key_id,omitempty"`
+	AttachedSessionID        string                       `json:"attached_session_id,omitempty"`
+	SessionGeneration        uint64                       `json:"session_generation,omitempty"`
+	LocalAttachmentObserved  bool                         `json:"local_attachment_observed,omitempty"`
+	AttachmentVerified       bool                         `json:"attachment_verified,omitempty"`
+	RelayState               string                       `json:"relay_state"`
+	PublicationID            string                       `json:"publication_id,omitempty"`
+	LeaseID                  string                       `json:"lease_id,omitempty"`
+	PublicURL                string                       `json:"public_url,omitempty"`
+	AuthProfile              string                       `json:"auth_profile"`
+	BackendAvailable         bool                         `json:"backend_available"`
+	BackendDetail            string                       `json:"backend_detail,omitempty"`
+	PublicTransport          bool                         `json:"public_transport"`
+	PublicVerified           bool                         `json:"public_verified"`
+	VerificationLevel        string                       `json:"verification_level,omitempty"`
+	VerificationEvidence     *config.VerificationEvidence `json:"verification_evidence,omitempty"`
+	IngressReady             bool                         `json:"ingress_ready"`
+	IngressDetail            string                       `json:"ingress_detail,omitempty"`
+	Layers                   ServiceLayers                `json:"layers"`
+	LastVerifiedAt           string                       `json:"last_verified_at,omitempty"`
+	LastFailure              string                       `json:"last_failure,omitempty"`
+	LastRecoveryAction       string                       `json:"last_recovery_action,omitempty"`
+	Reconcile                *config.ReconcileStatus      `json:"reconcile,omitempty"`
 }
 
 func canonicalHTTPLabel(name string) string {
@@ -135,27 +151,29 @@ func inspectServiceStatus(rec config.ServiceRecord, k *identity.KeyPair, keyID s
 		serviceID = rec.Identity.ServiceID
 	}
 	rep := ServiceStatusReport{
-		Name:               rec.Name,
-		ServiceID:          serviceID,
-		Type:               rec.Type,
-		Profile:            prof,
-		BackendMode:        bmode,
-		DesiredState:       rec.DesiredState,
-		Revision:           rec.Revision,
-		StateGeneration:    rec.StateGeneration,
-		State:              ServiceStateConfigured,
-		Health:             HealthUnknown,
-		ProcessState:       "unknown",
-		RelayState:         "unknown",
-		PublicationID:      rec.PublicationID,
-		LeaseID:            rec.LeaseID,
-		PublicURL:          rec.PublicURL,
-		PublicVerified:     false,
-		AuthProfile:        rec.Auth,
-		LastVerifiedAt:     rec.LastVerifiedAt,
-		LastFailure:        rec.LastFailure,
-		LastRecoveryAction: rec.LastRecoveryAction,
-		Reconcile:          rec.Reconcile,
+		Name:                    rec.Name,
+		ServiceID:               serviceID,
+		Type:                    rec.Type,
+		Profile:                 prof,
+		BackendMode:             bmode,
+		DesiredState:            rec.DesiredState,
+		Revision:                rec.Revision,
+		StateGeneration:         rec.StateGeneration,
+		DesiredConfigGeneration: rec.ConfigGeneration,
+		AppliedConfigGeneration: rec.AppliedConfigGeneration,
+		State:                   ServiceStateConfigured,
+		Health:                  HealthUnknown,
+		ProcessState:            "unknown",
+		RelayState:              "unknown",
+		PublicationID:           rec.PublicationID,
+		LeaseID:                 rec.LeaseID,
+		PublicURL:               rec.PublicURL,
+		PublicVerified:          false,
+		AuthProfile:             rec.Auth,
+		LastVerifiedAt:          rec.LastVerifiedAt,
+		LastFailure:             rec.LastFailure,
+		LastRecoveryAction:      rec.LastRecoveryAction,
+		Reconcile:               rec.Reconcile,
 		Layers: ServiceLayers{
 			Process:       "unknown",
 			Backend:       "unknown",
@@ -172,15 +190,85 @@ func inspectServiceStatus(rec config.ServiceRecord, k *identity.KeyPair, keyID s
 	//    Process state is NEVER promoted into transport connectivity (`Layers.Agent`).
 	unitInfo := inspectUnit(rec.SystemdUnit, ops)
 	rep.ProcessState = unitInfo.ActiveState
+	rep.PublisherPID = unitInfo.MainPID
+	rep.PublisherInvocationID = unitInfo.InvocationID
 	rep.Layers.Process = unitInfo.ActiveState
 	rep.RunningNow = unitInfo.ActiveState == "active"
 	rep.UnitEnabled = unitInfo.Enabled
+	expectedDigest := computeServiceConfigDigest(rec)
+	// OCL-R10-005: Separate managed systemd runtime identity verification from
+	// foreground runtimes. For managed systemd units (rec.SystemdUnit != ""),
+	// require complete verified identity (positive MainPID + canonical 32-hex
+	// InvocationID + reachable manager + no query failure). Incomplete or empty
+	// systemd identity responses fail closed rather than falling back.
+	var pubEv RuntimeConfigEvidence
+	var pubEvOK bool
+	if rec.SystemdUnit != "" {
+		if unitInfo.HasVerifiedIdentity() {
+			pubEv, pubEvOK = verifyRuntimeConfigEvidence(RuntimeEvidenceExpectation{
+				Profile:       prof,
+				ServiceName:   rec.Name,
+				Role:          runtimeRolePublisher,
+				ServiceID:     serviceID,
+				ConfigDigest:  expectedDigest,
+				MainPID:       unitInfo.MainPID,
+				InvocationID:  unitInfo.InvocationID,
+				PublicationID: rec.PublicationID,
+			})
+		}
+	} else {
+		// Intentional foreground runtime evidence contract (PID + /proc starttime + digest + profile + serviceID).
+		pubEv, pubEvOK = verifyRuntimeConfigEvidence(RuntimeEvidenceExpectation{
+			Profile:       prof,
+			ServiceName:   rec.Name,
+			Role:          runtimeRolePublisher,
+			ServiceID:     serviceID,
+			ConfigDigest:  expectedDigest,
+			PublicationID: rec.PublicationID,
+		})
+	}
 	if !unitInfo.ManagerReachable && unitInfo.Error != "" {
 		rep.LastFailure = unitInfo.Error
 	}
-	if bmode == config.BackendManaged && rec.BackendUnit != "" {
-		rep.BackendUnitState = queryUnitState(rec.BackendUnit, ops)
+	// OCL-R16-011 / OCL-R18-008 / OCL-R20-005: Separate local attachment
+	// observation from strict relay-correlated AttachmentVerified. Never set
+	// AttachmentVerified=true until exact relay session correlation succeeds.
+	if pubEvOK && pubEv.AuthenticatedSessionKeyID != "" {
+		rep.ObservedKeyID = pubEv.AuthenticatedSessionKeyID
+		rep.AuthenticatedKeyID = pubEv.AuthenticatedSessionKeyID
+		rep.AttachedSessionID = pubEv.SessionID
+		rep.SessionGeneration = pubEv.SessionGeneration
+		rep.LocalAttachmentObserved = pubEv.SessionID != "" && pubEv.AttachmentConfirmedAt != ""
 	}
+	rep.AttachmentVerified = false
+	if bmode == config.BackendManaged && rec.BackendUnit != "" {
+		backendUnitInfo := inspectUnit(rec.BackendUnit, ops)
+		rep.BackendUnitState = backendUnitInfo.ActiveState
+		rep.BackendPID = backendUnitInfo.MainPID
+		rep.BackendInvocationID = backendUnitInfo.InvocationID
+		if pubEvOK && backendUnitInfo.HasVerifiedIdentity() {
+			if beEv, beEvOK := verifyRuntimeConfigEvidence(RuntimeEvidenceExpectation{
+				Profile:       prof,
+				ServiceName:   rec.Name,
+				Role:          runtimeRoleBackend,
+				ServiceID:     serviceID,
+				ConfigDigest:  expectedDigest,
+				MainPID:       backendUnitInfo.MainPID,
+				InvocationID:  backendUnitInfo.InvocationID,
+				PublicationID: rec.PublicationID,
+				ExecPath:      rec.BackendExec,
+			}); beEvOK && beEv.ConfigGeneration == pubEv.ConfigGeneration {
+				rep.ObservedConfigGeneration = pubEv.ConfigGeneration
+			}
+		}
+	} else if pubEvOK {
+		rep.ObservedConfigGeneration = pubEv.ConfigGeneration
+	}
+	wantCfgGen := rec.ConfigGeneration
+	if wantCfgGen <= 0 {
+		wantCfgGen = 1
+	}
+	rep.CurrentRuntimeVerified = rep.ObservedConfigGeneration > 0 && rep.ObservedConfigGeneration == wantCfgGen
 
 	// 2. Local backend availability & protocol readiness.
 	if len(rec.StdioCmd) > 0 {
@@ -558,6 +646,29 @@ func inspectServiceStatus(rec config.ServiceRecord, k *identity.KeyPair, keyID s
 
 	p := res.Publication
 	rep.PublicationID = p.RouteID
+	// OCL-R18-008 / OCL-R19-008 / OCL-R20-005 / OCL-R20-006: Fail closed when
+	// relay session_evidence is absent (older relays remain transport-compatible
+	// without granting strict rotation settlement), and require exact correlation
+	// of lease_id, session_id, agent_key_id, and generation.
+	rep.PublicationOwnerKeyID = p.OwnerKeyID
+	rep.AttachmentVerified = false
+	if rep.LocalAttachmentObserved && p.SessionLive && p.SessionEvidence != nil && p.SessionEvidence.SessionLive {
+		relayEv := p.SessionEvidence
+		expectedLeaseID := ""
+		if p.LeaseID != nil {
+			expectedLeaseID = strings.TrimSpace(*p.LeaseID)
+		}
+		canonicalSessionID := protocol.SessionID(relayEv.LeaseID, relayEv.Generation)
+		expectedSessionID := strings.TrimSpace(relayEv.SessionID)
+		if expectedSessionID == "" {
+			expectedSessionID = canonicalSessionID
+		}
+		leaseMatch := expectedLeaseID != "" && relayEv.LeaseID == expectedLeaseID
+		keyMatch := relayEv.AgentKeyID != "" && relayEv.AgentKeyID == rep.AuthenticatedKeyID
+		genMatch := relayEv.Generation > 0 && relayEv.Generation == rep.SessionGeneration
+		sessMatch := canonicalSessionID != "" && expectedSessionID == canonicalSessionID && expectedSessionID == rep.AttachedSessionID
+		rep.AttachmentVerified = leaseMatch && keyMatch && genMatch && sessMatch
+	}
 	if p.URL != nil {
 		rep.PublicURL = *p.URL
 	}

@@ -81,9 +81,37 @@ func remoteIP(r *http.Request) string {
 // sets or appends). A non-loopback peer means the edge was bypassed,
 // so forwarded headers are ignored and the direct peer is used (P1-06).
 // Unparseable values fall back to the direct peer.
+// isTrustedLocalEdgePeer reports whether remoteAddr represents a trusted local
+// edge address in legacy loopback mode. For HTTP request handling, prefer
+// isTrustedEdgeRequest(r), which binds trust to the actual Unix listener
+// context (OCL-R15-001) instead of trusting a raw "@" RemoteAddr string.
+func isTrustedLocalEdgePeer(remoteAddr string) bool {
+	if remoteAddr == "@" {
+		return true
+	}
+	return isLoopback(remoteAddr)
+}
+
+// isTrustedEdgeRequest reports whether r arrived over a trusted local TLS edge.
+// When the relay serves on the restricted Unix socket (TrustedEdgeUnixOnly),
+// ONLY connections verified by TrustedEdgeConnContext are trusted; arbitrary
+// loopback TCP callers and raw RemoteAddr=="@" strings are rejected (OCL-R15-001).
+func isTrustedEdgeRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if isTrustedUnixEdgeRequest(r) {
+		return true
+	}
+	if isTrustedEdgeUnixOnlyContext(r.Context()) {
+		return false
+	}
+	return isLoopback(r.RemoteAddr)
+}
+
 func clientIP(r *http.Request) string {
 	peer := remoteIP(r)
-	if ip := net.ParseIP(peer); ip == nil || !isLoopbackIP(ip.String()) {
+	if !isTrustedEdgeRequest(r) {
 		return peer
 	}
 	fwd := r.Header.Get("X-Forwarded-For")
@@ -130,7 +158,7 @@ func publicScheme(r *http.Request) string {
 	if r.TLS != nil {
 		return "https"
 	}
-	if isLoopback(r.RemoteAddr) {
+	if isTrustedEdgeRequest(r) {
 		if v := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); v == "https" {
 			return "https"
 		}

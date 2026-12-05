@@ -87,8 +87,8 @@ func TestConsentPageNotURLCredential(t *testing.T) {
 	req3.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec3 := httptest.NewRecorder()
 	s.ServeConsent(rec3, req3)
-	if rec3.Code != http.StatusFound {
-		t.Fatalf("consent POST status=%d body=%q, want 302", rec3.Code, rec3.Body.String())
+	if rec3.Code != http.StatusSeeOther {
+		t.Fatalf("consent POST status=%d body=%q, want 303", rec3.Code, rec3.Body.String())
 	}
 	if !strings.HasPrefix(rec3.Header().Get("Location"), "http://127.0.0.1:59999/cb?code=") {
 		t.Fatalf("consent redirect=%q", rec3.Header().Get("Location"))

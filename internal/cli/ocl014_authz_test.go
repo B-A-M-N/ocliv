@@ -118,13 +118,13 @@ func TestOCL014NoCrossProductPermissionEscalation(t *testing.T) {
 }
 
 func TestOCL014ControlCenterHardeningLogoutCASAndStrictCSP(t *testing.T) {
-	seedEnrolledProfileForTest(t, "https://bamnlabs.duckdns.org")
+	seedEnrolledProfileForTest(t, "https://relay.example.com")
 	k, keyID, _ := loadKeyForProfile("default")
 	tmp := t.TempDir()
 	t.Setenv("OCLIV_PERMISSIONS_FILE", filepath.Join(tmp, "agent-permissions.json"))
 	t.Setenv("OCLIV_APPROVAL_REQUESTS_FILE", filepath.Join(tmp, "approval-requests.json"))
 
-	cc, err := newControlCenterServer("127.0.0.1:44123", "https://bamnlabs.duckdns.org", k, keyID, serviceOps{})
+	cc, err := newControlCenterServer("127.0.0.1:44123", "https://relay.example.com", k, keyID, serviceOps{})
 	if err != nil {
 		t.Fatal(err)
 	}

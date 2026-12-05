@@ -21,7 +21,7 @@ import (
 
 // registerSession bridges to yamux, publishes the live route (F06), and
 // supervises disconnect -> RECONNECTING -> EXPIRED (F10, F11).
-func (s *Server) registerSession(_ context.Context, conn *websocket.Conn, ls *lease.Lease, tenantID, keyID, _ string) {
+func (s *Server) registerSession(_ context.Context, conn *websocket.Conn, ls *lease.Lease, tenantID, keyID, _ string, peerCaps ...[]string) {
 	netConn := websocket.NetConn(context.Background(), conn, websocket.MessageBinary)
 	ys, err := yamux.Client(netConn, yamux.DefaultConfig())
 	if err != nil {
@@ -31,10 +31,23 @@ func (s *Server) registerSession(_ context.Context, conn *websocket.Conn, ls *le
 		}
 		return
 	}
+	negotiated := map[string]bool{}
+	if len(peerCaps) > 0 && len(peerCaps[0]) > 0 {
+		relaySet := map[string]bool{}
+		for _, c := range s.relayCapabilities() {
+			relaySet[c] = true
+		}
+		for _, c := range peerCaps[0] {
+			if relaySet[c] {
+				negotiated[c] = true
+			}
+		}
+	}
 	sess := &Session{
 		LeaseID: ls.ID, TenantID: tenantID, KeyID: keyID,
 		Hostname: ls.Hostname, Generation: ls.Generation, AccessMode: ls.AccessMode,
-		Yamux: ys, Budget: s.budgets.For(ls.ID), LastSeen: time.Now(), closed: make(chan struct{}),
+		Capabilities: negotiated,
+		Yamux:        ys, Budget: s.budgets.For(ls.ID), LastSeen: time.Now(), closed: make(chan struct{}),
 	}
 	s.registry.mu.Lock()
 	var retired *Session

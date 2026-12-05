@@ -19,12 +19,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/B-A-M-N/ocliv/internal/apperr"
+	"github.com/B-A-M-N/ocliv/internal/relay"
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 	"github.com/B-A-M-N/ocliv/internal/setup"
 )
 
@@ -38,6 +38,8 @@ import (
 var setupManagedDestinations = []string{
 	"/etc/caddy/Caddyfile",
 	"/etc/ocliv/relay.env",
+	setup.DefaultCaddyDNS01EnvPath,
+	setup.DefaultCaddyDNS01DropInPath,
 	"/etc/ocliv/dns-refresh.env",
 	"/usr/local/bin/ocliv-relay-launch.sh",
 	"/etc/systemd/system/ocliv-relay.service",
@@ -52,8 +54,8 @@ var setupManagedDestinations = []string{
 const (
 	defaultEchoV4           = "https://api4.ipify.org"
 	defaultEchoV6           = "https://api6.ipify.org"
-	setupStateSchemaVersion = 2
-	setupTemplateVersion    = 2
+	setupStateSchemaVersion = setup.StateSchemaVersion
+	setupTemplateVersion    = setup.TemplateVersion
 	defaultEdgeMode         = "wildcard"
 )
 
@@ -65,95 +67,28 @@ func DefaultEdgeMode() string { return defaultEdgeMode }
 // stageEnrollmentComplete is intentionally absent: relay provisioning no
 // longer enrolls a publisher. The relay is a separate role from publishers.
 const (
-	stageDetected          = "DETECTED"
-	stageDNSUpdated        = "DNS_UPDATED"
-	stageDNSVerified       = "DNS_VERIFIED"
-	stageArtifactsRendered = "ARTIFACTS_RENDERED"
-	stageSystemInstalled   = "SYSTEM_INSTALLED"
-	stageRelayReady        = "RELAY_READY"
-	stageRefreshTimerReady = "REFRESH_TIMER_READY"
-	stageComplete          = "COMPLETE"
+	stageDetected          = setup.StageDetected
+	stageDNSUpdated        = setup.StageDNSUpdated
+	stageDNSVerified       = setup.StageDNSVerified
+	stageArtifactsRendered = setup.StageArtifactsRendered
+	stageSystemInstalled   = setup.StageSystemInstalled
+	stageRelayReady        = setup.StageRelayReady
+	stageEdgeReady         = setup.StageEdgeReady
+	stageRefreshTimerReady = setup.StageRefreshTimerReady
+	stageComplete          = setup.StageComplete
 )
 
-var setupStageOrder = []string{
-	stageDetected,
-	stageDNSUpdated,
-	stageDNSVerified,
-	stageArtifactsRendered,
-	stageSystemInstalled,
-	stageRelayReady,
-	stageRefreshTimerReady,
-	stageComplete,
-}
+var setupStageOrder = setup.StageOrder
 
-func setupStageIndex(stage string) int {
-	s := strings.ToUpper(strings.TrimSpace(stage))
-	for i, candidate := range setupStageOrder {
-		if candidate == s {
-			return i
-		}
-	}
-	return -1
-}
+func setupStageIndex(stage string) int { return setup.StageIndex(stage) }
 
-// setupState persists versioned non-secret setup progress at
-// <configDir>/setup-state.json so an interrupted `ocliv setup` can revalidate
-// external evidence and resume cleanly without persisting raw credentials.
-type setupState struct {
-	SchemaVersion   int               `json:"schema_version"`
-	TemplateVersion int               `json:"template_version,omitempty"`
-	Fingerprint     string            `json:"fingerprint,omitempty"`
-	DetectedPath    string            `json:"detected_path,omitempty"`
-	Hostname        string            `json:"hostname,omitempty"`
-	EdgeMode        string            `json:"edge_mode,omitempty"`
-	ACMEEmail       string            `json:"acme_email,omitempty"`
-	DNSProvider     string            `json:"dns_provider,omitempty"`
-	DNSEnvName      string            `json:"dns_env_name,omitempty"`
-	OutDir          string            `json:"out_dir,omitempty"`
-	DataDir         string            `json:"data_dir,omitempty"`
-	CompletedStage  string            `json:"completed_stage,omitempty"`
-	StageEvidence   map[string]string `json:"stage_evidence,omitempty"`
-	Blocker         string            `json:"blocker,omitempty"`
-	BinaryVersion   string            `json:"binary_version,omitempty"`
-	UpdatedAt       string            `json:"updated_at,omitempty"`
-}
+type setupState = setup.State
+type SetupFingerprint = setup.Fingerprint
 
-// SetupFingerprint captures every non-secret deployment-affecting input so any
-// change to topology, DNS provider/env-var name, paths, Caddy version, or
-// rendered template version invalidates stale resume evidence.
-type SetupFingerprint struct {
-	Hostname        string `json:"hostname"`
-	EdgeMode        string `json:"edge_mode"`
-	ACMEEmail       string `json:"acme_email"`
-	DNSProvider     string `json:"dns_provider"`
-	DNSEnvName      string `json:"dns_env_name"`
-	OutDir          string `json:"out_dir"`
-	DataDir         string `json:"data_dir"`
-	CaddyVersion    string `json:"caddy_version"`
-	TemplateVersion int    `json:"template_version"`
-}
-
-func computeSetupFingerprint(fp SetupFingerprint) string {
-	fp.Hostname = strings.ToLower(strings.TrimSpace(fp.Hostname))
-	fp.EdgeMode = strings.TrimSpace(fp.EdgeMode)
-	fp.ACMEEmail = strings.TrimSpace(fp.ACMEEmail)
-	fp.DNSProvider = strings.ToLower(strings.TrimSpace(fp.DNSProvider))
-	fp.DNSEnvName = strings.TrimSpace(fp.DNSEnvName)
-	fp.OutDir = strings.TrimSpace(fp.OutDir)
-	fp.DataDir = strings.TrimSpace(fp.DataDir)
-	if fp.CaddyVersion == "" {
-		fp.CaddyVersion = setup.PinnedCaddyVersion
-	}
-	if fp.TemplateVersion == 0 {
-		fp.TemplateVersion = setupTemplateVersion
-	}
-	raw, _ := json.Marshal(fp)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
+func computeSetupFingerprint(fp SetupFingerprint) string { return setup.ComputeFingerprint(fp) }
 
 func setupFingerprint(hostname, edge, acmeEmail string) string {
-	return computeSetupFingerprint(SetupFingerprint{
+	return setup.ComputeFingerprint(SetupFingerprint{
 		Hostname:  hostname,
 		EdgeMode:  edge,
 		ACMEEmail: acmeEmail,
@@ -301,12 +236,68 @@ func checkpointSetup(st *setupState, stage string, evidence map[string]string) e
 	return saveSetupState(*st)
 }
 
-// revalidateStage returns a per-stage validator with live system checks where
-// possible. DNS_VERIFIED performs an actual hostname lookup; installed/ready
-// stages inspect systemd service state; artifact stages check that rendered
-// files still exist on disk.
+func sha256FileHex(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func computeRenderedArtifactDigests(dir string) (map[string]string, error) {
+	out := make(map[string]string, 3)
+	for _, f := range []string{"Caddyfile", "relay.env", "ocliv-relay.service"} {
+		h, err := sha256FileHex(filepath.Join(dir, f))
+		if err != nil {
+			return nil, fmt.Errorf("hash rendered artifact %s: %w", f, err)
+		}
+		out[f] = h
+	}
+	return out, nil
+}
+
+func computeInstalledArtifactDigests(deployDir string) (map[string]string, error) {
+	paths := map[string]string{
+		"Caddyfile":           setup.DefaultCleanHostArtifacts.Caddyfile,
+		"relay.env":           setup.DefaultCleanHostArtifacts.EnvFile,
+		"ocliv-relay.service": setup.DefaultCleanHostArtifacts.Unit,
+	}
+	return verifyExpectedVsObservedInstalledDigests(deployDir, paths)
+}
+
+// verifyExpectedVsObservedInstalledDigests computes the expected installed
+// digest from deployDir using setup.ExpectedInstalledArtifactContent and
+// compares it against the actual installed destination digest (OCL-R20-008).
+func verifyExpectedVsObservedInstalledDigests(deployDir string, destinations map[string]string) (map[string]string, error) {
+	out := make(map[string]string, len(destinations))
+	for name, dst := range destinations {
+		rendered, rerr := os.ReadFile(filepath.Join(deployDir, name))
+		if rerr != nil {
+			return nil, fmt.Errorf("read rendered artifact %s: %w", name, rerr)
+		}
+		expectedBytes := setup.ExpectedInstalledArtifactContent(name, rendered)
+		expSum := sha256.Sum256(expectedBytes)
+		expectedHex := hex.EncodeToString(expSum[:])
+		observedHex, oerr := sha256FileHex(dst)
+		if oerr != nil {
+			return nil, fmt.Errorf("hash installed artifact %s (%s): %w", name, dst, oerr)
+		}
+		if observedHex != expectedHex {
+			return nil, fmt.Errorf("installed artifact %s (%s) digest %s != expected %s", name, dst, observedHex, expectedHex)
+		}
+		out[name] = observedHex
+	}
+	return out, nil
+}
+
+// revalidateStage returns a per-stage validator with live system and strict
+// fail-closed artifact digest checks (OCL-R18-010, OCL-R19-010..011):
+// missing digests fail closed instead of falling back to os.Stat, and
+// installed relay.env is verified against its installed managed digest.
 func revalidateStage(st setupState) func(string) bool {
-	return func(stage string) bool {
+	var check func(stage string) bool
+	check = func(stage string) bool {
 		switch stage {
 		case stageDetected:
 			return st.StageEvidence[stageDetected] != ""
@@ -330,7 +321,13 @@ func revalidateStage(st setupState) func(string) bool {
 				return false
 			}
 			for _, f := range []string{"Caddyfile", "relay.env", "ocliv-relay.service"} {
-				if _, err := os.Stat(filepath.Join(artifactDir, f)); err != nil {
+				want := st.ArtifactDigests[f]
+				if want == "" {
+					// OCL-R19-010: Fail closed on missing digest evidence.
+					return false
+				}
+				got, herr := sha256FileHex(filepath.Join(artifactDir, f))
+				if herr != nil || got != want {
 					return false
 				}
 			}
@@ -339,29 +336,79 @@ func revalidateStage(st setupState) func(string) bool {
 			if st.StageEvidence[stageSystemInstalled] == "" {
 				return false
 			}
-			if _, err := os.Stat("/etc/caddy/Caddyfile"); err != nil {
-				return false
+			installed := map[string]string{
+				"Caddyfile":           setup.DefaultCleanHostArtifacts.Caddyfile,
+				"relay.env":           setup.DefaultCleanHostArtifacts.EnvFile,
+				"ocliv-relay.service": setup.DefaultCleanHostArtifacts.Unit,
 			}
-			if _, err := os.Stat("/etc/ocliv/relay.env"); err != nil {
-				return false
+			for name, dst := range installed {
+				want := st.InstalledArtifactDigests[name]
+				if want == "" {
+					// OCL-R19-010 / OCL-R19-011: Require explicit installed
+					// digest for all three artifacts including relay.env.
+					return false
+				}
+				got, herr := sha256FileHex(dst)
+				if herr != nil || got != want {
+					return false
+				}
 			}
 			return exec.Command("systemctl", "is-enabled", "ocliv-relay").Run() == nil
 		case stageRelayReady:
 			if st.StageEvidence[stageRelayReady] == "" {
 				return false
 			}
-			return exec.Command("systemctl", "is-active", "ocliv-relay").Run() == nil
+			if exec.Command("systemctl", "is-active", "ocliv-relay").Run() != nil {
+				return false
+			}
+			if sock := strings.TrimSpace(st.EdgeSocket); sock != "" {
+				fi, err := os.Lstat(sock)
+				if err != nil || fi.Mode()&os.ModeSocket == 0 {
+					return false
+				}
+			}
+			return true
+		case stageEdgeReady:
+			if st.StageEvidence[stageEdgeReady] == "" {
+				return false
+			}
+			if exec.Command("systemctl", "is-active", "caddy").Run() != nil {
+				return false
+			}
+			relayHost := strings.TrimSpace(st.RelayHost)
+			if relayHost == "" {
+				relayHost = setup.ResolveControlHostFromEnv(st.OutDir, st.Hostname)
+			}
+			if sock := strings.TrimSpace(st.EdgeSocket); sock != "" {
+				if _, err := setup.VerifyEdgeConnectivity(sock, relayHost); err != nil {
+					return false
+				}
+			} else if relayHost != "" {
+				if err := setup.VerifyRunningCaddyForwarding(relayHost); err != nil {
+					return false
+				}
+			}
+			return true
 		case stageRefreshTimerReady:
 			if st.StageEvidence[stageRefreshTimerReady] == "" {
 				return false
 			}
 			return exec.Command("systemctl", "is-active", "ocliv-dns-refresh.timer").Run() == nil
 		case stageComplete:
-			return st.CompletedStage == stageComplete
+			if st.CompletedStage != stageComplete {
+				return false
+			}
+			for _, req := range []string{stageArtifactsRendered, stageSystemInstalled, stageRelayReady, stageEdgeReady} {
+				if st.StageEvidence[req] != "" && !check(req) {
+					return false
+				}
+			}
+			return true
 		default:
 			return false
 		}
 	}
+	return check
 }
 
 // stageAtOrBefore reports whether stage a is at or before stage b in the
@@ -410,12 +457,13 @@ func cmdSetup(argv []string) int {
 	provider := ""
 	dnsProvider := ""
 	dnsEnv := ""
+	dns01TokenFile := ""
 	compartment := ""
 	zone := ""
 	confirmCreate := false
 	refreshDNS := false
 	edge := "auto"
-	edgeExplicit := false
+	var flags setupExplicitFlags
 	echoV4, echoV6 := defaultEchoV4, defaultEchoV6
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
@@ -433,39 +481,60 @@ func cmdSetup(argv []string) int {
 			refreshDNS = true
 		case strings.HasPrefix(a, "--hostname="):
 			hostname = strings.TrimPrefix(a, "--hostname=")
+			flags.Hostname = true
 		case a == "--hostname" && i+1 < len(argv):
 			i++
 			hostname = argv[i]
+			flags.Hostname = true
 		case strings.HasPrefix(a, "--token-file="):
 			tokenFile = strings.TrimPrefix(a, "--token-file=")
+			flags.TokenFile = true
 		case a == "--token-file" && i+1 < len(argv):
 			i++
 			tokenFile = argv[i]
+			flags.TokenFile = true
 		case strings.HasPrefix(a, "--acme-email="):
 			acmeEmail = strings.TrimPrefix(a, "--acme-email=")
+			flags.ACMEEmail = true
 		case a == "--acme-email" && i+1 < len(argv):
 			i++
 			acmeEmail = argv[i]
+			flags.ACMEEmail = true
 		case strings.HasPrefix(a, "--dns-provider="):
 			dnsProvider = strings.TrimPrefix(a, "--dns-provider=")
+			flags.DNSProvider = true
 		case a == "--dns-provider" && i+1 < len(argv):
 			i++
 			dnsProvider = argv[i]
+			flags.DNSProvider = true
 		case strings.HasPrefix(a, "--dns-env="):
 			dnsEnv = strings.TrimPrefix(a, "--dns-env=")
+			flags.DNSEnvName = true
 		case a == "--dns-env" && i+1 < len(argv):
 			i++
 			dnsEnv = argv[i]
+			flags.DNSEnvName = true
+		case strings.HasPrefix(a, "--dns01-token-file="):
+			dns01TokenFile = strings.TrimPrefix(a, "--dns01-token-file=")
+			flags.DNS01TokenFile = true
+		case a == "--dns01-token-file" && i+1 < len(argv):
+			i++
+			dns01TokenFile = argv[i]
+			flags.DNS01TokenFile = true
 		case strings.HasPrefix(a, "--out="):
 			outDir = strings.TrimPrefix(a, "--out=")
+			flags.OutDir = true
 		case a == "--out" && i+1 < len(argv):
 			i++
 			outDir = argv[i]
+			flags.OutDir = true
 		case strings.HasPrefix(a, "--data-dir="):
 			dataDir = strings.TrimPrefix(a, "--data-dir=")
+			flags.DataDir = true
 		case a == "--data-dir" && i+1 < len(argv):
 			i++
 			dataDir = argv[i]
+			flags.DataDir = true
 		case strings.HasPrefix(a, "--provider="):
 			provider = strings.TrimPrefix(a, "--provider=")
 		case a == "--provider" && i+1 < len(argv):
@@ -485,11 +554,11 @@ func cmdSetup(argv []string) int {
 			confirmCreate = true
 		case strings.HasPrefix(a, "--edge="):
 			edge = strings.TrimPrefix(a, "--edge=")
-			edgeExplicit = true
+			flags.Edge = true
 		case a == "--edge" && i+1 < len(argv):
 			i++
 			edge = argv[i]
-			edgeExplicit = true
+			flags.Edge = true
 		case strings.HasPrefix(a, "--echo-v4="):
 			echoV4 = strings.TrimPrefix(a, "--echo-v4=")
 		case a == "--echo-v4" && i+1 < len(argv):
@@ -507,21 +576,27 @@ func cmdSetup(argv []string) int {
 	}
 	if auto && !check && !dryRun && !refreshDNS && echoV4 == defaultEchoV4 && echoV6 == defaultEchoV6 {
 		if prev, ok := loadSetupState(); ok {
-			if hostname == "" && prev.Hostname != "" {
-				hostname = prev.Hostname
-			}
-			if acmeEmail == "" && prev.ACMEEmail != "" {
-				acmeEmail = prev.ACMEEmail
-			}
-			if !edgeExplicit && prev.EdgeMode != "" {
-				edge = prev.EdgeMode
-			}
-			if dnsProvider == "" && prev.DNSProvider != "" {
-				dnsProvider = prev.DNSProvider
-			}
-			if outDir == "" && prev.OutDir != "" {
-				outDir = prev.OutDir
-			}
+			merged := mergeSetupInputPrecedence(setupInputs{
+				Hostname:       hostname,
+				Edge:           edge,
+				EdgeExplicit:   flags.Edge,
+				ACMEEmail:      acmeEmail,
+				DNSProvider:    dnsProvider,
+				DNSEnvName:     dnsEnv,
+				TokenFile:      tokenFile,
+				DNS01TokenFile: dns01TokenFile,
+				OutDir:         outDir,
+				DataDir:        dataDir,
+			}, prev, true, flags)
+			hostname = merged.Hostname
+			edge = merged.Edge
+			acmeEmail = merged.ACMEEmail
+			dnsProvider = merged.DNSProvider
+			dnsEnv = merged.DNSEnvName
+			tokenFile = merged.TokenFile
+			dns01TokenFile = merged.DNS01TokenFile
+			outDir = merged.OutDir
+			dataDir = merged.DataDir
 		}
 	}
 	if auto && !check && !refreshDNS && !persistentSupervisorSupported() {
@@ -583,6 +658,58 @@ func cmdSetup(argv []string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	d := setup.Gather(ctx, echoV4, echoV6)
+	// OCL-R3-UX-001 / UX-001..UX-002: When invoked interactively with any
+	// missing required input (even when partial flags were supplied), resolve
+	// missing inputs and acquire DNS credentials via masked TTY input over the
+	// existing setup planner/executor. Non-interactive, --check, --dry-run,
+	// and --json modes remain strictly deterministic.
+	needsInteractive := hostname == "" || (auto && (acmeEmail == "" || !hasDNSTokenAvailable(tokenFile, hostname) || (edge == "wildcard" && dnsProvider == "")))
+	if needsInteractive && !check && !dryRun && !jsonOut && !refreshDNS && provider == "" && stdinIsTTY() {
+		res, rerr := resolveMissingSetupInputs(
+			os.Stdin,
+			os.Stdout,
+			func(prompt string) (string, error) { return readMaskedSecretTTY(os.Stdout, prompt) },
+			d,
+			prevState,
+			setupInputs{
+				Hostname:       hostname,
+				Edge:           edge,
+				EdgeExplicit:   flags.Edge,
+				ACMEEmail:      acmeEmail,
+				DNSProvider:    dnsProvider,
+				DNSEnvName:     dnsEnv,
+				TokenFile:      tokenFile,
+				DNS01TokenFile: dns01TokenFile,
+				OutDir:         outDir,
+				DataDir:        dataDir,
+			},
+		)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "error: setup input resolution failed: %v\n", rerr)
+			return apperr.ExitInternal
+		}
+		// OCL-R14-014: Enforce structured resolution gate before enabling
+		// automated provisioning; never treat a non-error interactive return
+		// as complete input resolution.
+		proceed, gateBlocker := evaluateSetupResolutionGate(res)
+		if res.Cancelled {
+			fmt.Fprintln(os.Stderr, "setup cancelled by operator; no provisioning executed")
+			return apperr.ExitOK
+		}
+		hostname = res.Inputs.Hostname
+		edge = res.Inputs.Edge
+		flags.Edge = res.Inputs.EdgeExplicit
+		acmeEmail = res.Inputs.ACMEEmail
+		dnsProvider = res.Inputs.DNSProvider
+		dnsEnv = res.Inputs.DNSEnvName
+		tokenFile = res.Inputs.TokenFile
+		dns01TokenFile = res.Inputs.DNS01TokenFile
+		if !proceed {
+			fmt.Fprintf(os.Stderr, "setup blocked: %s (re-run `ocliv setup` to supply missing inputs)\n", gateBlocker)
+			return apperr.ExitCLIValidation
+		}
+		auto = true
+	}
 	// When resuming, preserve all previously accumulated evidence so that
 	// checkpoints merge into the existing record rather than overwriting it.
 	// Overwrite only current run's configuration inputs.
@@ -593,6 +720,7 @@ func cmdSetup(argv []string) int {
 	state.ACMEEmail = acmeEmail
 	state.DNSProvider = dnsProvider
 	state.DNSEnvName = dnsEnv
+	state.DNS01TokenFile = dns01TokenFile
 	state.OutDir = outDir
 	state.DataDir = dataDir
 	state.TemplateVersion = setupTemplateVersion
@@ -782,46 +910,12 @@ func runSetupRefreshDNS(ctx context.Context, hostname, tokenFile, echoV4, echoV6
 	return apperr.ExitOK
 }
 
-// readSecretFileStrict reads an owner-only secret file safely using a single
-// O_NOFOLLOW file descriptor (preventing symlink/TOCTOU races under sudo),
-// verifying regular file type, mode 0600, approved owner UID, and bounded size.
+// readSecretFileStrict reads an owner-only secret file safely using secfile's
+// single-FD O_NOFOLLOW + PrivilegedSetupSecretPolicy (SEC-002).
 func readSecretFileStrict(path string) (string, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	raw, err := secfile.ReadProtectedFileWithPolicy(path, secfile.PrivilegedSetupSecretPolicy(4096))
 	if err != nil {
 		return "", err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("secret file %q must be a regular file", path)
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("token file %q is group/other-readable (want 0600); fix permissions first", path)
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		euid := uint32(os.Geteuid())
-		allowed := st.Uid == euid || st.Uid == 0
-		if !allowed && euid == 0 {
-			if suidStr := strings.TrimSpace(os.Getenv("SUDO_UID")); suidStr != "" {
-				if suid, perr := strconv.ParseUint(suidStr, 10, 32); perr == nil && st.Uid == uint32(suid) {
-					allowed = true
-				}
-			}
-		}
-		if !allowed {
-			return "", fmt.Errorf("token file %q owned by unexpected uid %d", path, st.Uid)
-		}
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 4096+1))
-	if err != nil {
-		return "", err
-	}
-	if len(raw) > 4096 {
-		return "", fmt.Errorf("token file %q exceeds 4096 byte limit", path)
 	}
 	return strings.TrimSpace(string(raw)), nil
 }
@@ -885,9 +979,12 @@ func runSetupDNS(ctx context.Context, d setup.Detection, hostname, tokenFile, ac
 		}
 		fmt.Printf("dns updated for %s; verify with: dig +short %s A; dig +short %s AAAA\n", hostname, hostname, hostname)
 		if state != nil {
-			_ = checkpointSetup(state, stageDNSUpdated, map[string]string{
+			if cerr := checkpointSetup(state, stageDNSUpdated, map[string]string{
 				stageDNSUpdated: time.Now().UTC().Format(time.RFC3339),
-			})
+			}); cerr != nil {
+				fmt.Fprintf(os.Stderr, "error: DNS updated for %s, but checkpoint persistence failed (re-inspect before retry): %v\n", hostname, cerr)
+				return apperr.ExitInternal
+			}
 		}
 	}
 
@@ -922,9 +1019,12 @@ func runSetupDNS(ctx context.Context, d setup.Detection, hostname, tokenFile, ac
 			}
 		}
 		if state != nil {
-			_ = checkpointSetup(state, stageDNSVerified, map[string]string{
+			if cerr := checkpointSetup(state, stageDNSVerified, map[string]string{
 				stageDNSVerified: strings.Join(addrs, ","),
-			})
+			}); cerr != nil {
+				fmt.Fprintf(os.Stderr, "error: DNS verified for %s, but checkpoint persistence failed: %v\n", hostname, cerr)
+				return apperr.ExitInternal
+			}
 		}
 	}
 
@@ -948,6 +1048,9 @@ func runSetupDNS(ctx context.Context, d setup.Detection, hostname, tokenFile, ac
 		fmt.Printf("setup: skipping %s (already verified in %s)\n", stageArtifactsRendered, outDir)
 	} else {
 		initArgv := []string{"--domain", hostname, "--edge", edge, "--acme-email", acmeEmail, "--out", outDir}
+		if edge != "tunnel" {
+			initArgv = append(initArgv, "--edge-socket", relay.DefaultTrustedEdgeSocketPath)
+		}
 		if edge != "wildcard" {
 			initArgv = append(initArgv, "--mcp-host", hostname)
 		} else {
@@ -968,14 +1071,29 @@ func runSetupDNS(ctx context.Context, d setup.Detection, hostname, tokenFile, ac
 			return apperr.ExitInternal
 		}
 		if state != nil {
-			_ = checkpointSetup(state, stageArtifactsRendered, map[string]string{
+			digests, derr := computeRenderedArtifactDigests(outDir)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "error: artifacts rendered to %s, but digest computation failed: %v\n", outDir, derr)
+				return apperr.ExitInternal
+			}
+			state.ArtifactDigests = digests
+			state.EdgeSocket = detectDeployEdgeSocket(outDir)
+			state.RelayHost = setup.ResolveControlHostFromEnv(outDir, hostname)
+			if cerr := checkpointSetup(state, stageArtifactsRendered, map[string]string{
 				stageArtifactsRendered: outDir,
-			})
+			}); cerr != nil {
+				fmt.Fprintf(os.Stderr, "error: artifacts rendered to %s, but checkpoint persistence failed: %v\n", outDir, cerr)
+				return apperr.ExitInternal
+			}
 		}
 	}
 
 	fmt.Printf("deployment rendered to %s\n", outDir)
-	code, completed := runSetupBootstrap(d, hostname, outDir, dataDir, token, dnsProvider, state, skipStage)
+	dns01TokenFile := ""
+	if state != nil {
+		dns01TokenFile = state.DNS01TokenFile
+	}
+	code, completed := runSetupBootstrap(d, hostname, outDir, dataDir, token, dnsProvider, dnsEnv, dns01TokenFile, state, skipStage)
 	if code == apperr.ExitOK && completed {
 		fmt.Printf("relay provisioning complete for %s\n", hostname)
 	} else {
@@ -1012,7 +1130,20 @@ func wildcardAAAASuffix(v6 string) string {
 // completed: manual-only plans and hard blocks report ACTION_REQUIRED
 // (ExitRelayTLS), never success, so callers never treat a printed
 // plan as a functioning tunnel.
-func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken, dnsProvider string, state *setupState, skipStage func(string) bool) (int, bool) {
+func detectDeployEdgeSocket(deployDir string) string {
+	raw, err := os.ReadFile(filepath.Join(deployDir, "relay.env"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && k == "OCLIV_EDGE_SOCKET" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken, dnsProvider, dnsEnv, dns01TokenFile string, state *setupState, skipStage func(string) bool) (int, bool) {
 	_, caddyErr := exec.LookPath("caddy")
 	caddyPresent := caddyErr == nil
 	caddyHasDNS := true
@@ -1023,11 +1154,14 @@ func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken
 		AsRoot:            os.Geteuid() == 0,
 		CaddyPresent:      caddyPresent,
 		DNSProvider:       dnsProvider,
+		DNS01EnvName:      dnsEnv,
+		DNS01TokenFile:    dns01TokenFile,
 		CaddyHasDNSModule: caddyHasDNS,
 		Path:              d.Path,
 		Hostname:          hostname,
 		DeployDir:         deployDir,
 		DataDir:           dataDir,
+		EdgeSocket:        detectDeployEdgeSocket(deployDir),
 	}
 	self, selfErr := os.Executable()
 	steps, blockReason := setup.PlanBootstrap(env)
@@ -1046,6 +1180,12 @@ func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken
 	setup.ResetStartedUnits()
 	setup.MarkPreState(preState)
 	allAuto := true
+	relayHost := setup.ResolveControlHostFromEnv(deployDir, env.Hostname)
+	edgeReqs := setup.EdgeActivationRequirements{
+		TransportChanged: strings.TrimSpace(env.EdgeSocket) != "",
+		EdgeSocket:       strings.TrimSpace(env.EdgeSocket),
+		RelayHost:        relayHost,
+	}
 	for _, s := range steps {
 		if !s.Auto {
 			allAuto = false
@@ -1055,11 +1195,16 @@ func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken
 		// Skip already-proven stages when resuming.
 		if skipStage != nil {
 			switch s.Title {
-			case "install Caddy", "create service account", "install binary", "install launcher",
+			case "install Caddy", "create service account", "configure Caddy edge socket access", "install binary", "install launcher",
 				"create data directory", "install relay environment", "install Caddyfile",
-				"activate and reload Caddy", "install systemd unit":
+				"install Caddy DNS-01 credential", "install systemd unit":
 				if skipStage(stageSystemInstalled) {
 					fmt.Printf("auto: %s ... skipped (stage %s already verified)\n", s.Title, stageSystemInstalled)
+					continue
+				}
+			case "activate and reload Caddy":
+				if skipStage(stageEdgeReady) {
+					fmt.Printf("auto: %s ... skipped (stage %s already verified)\n", s.Title, stageEdgeReady)
 					continue
 				}
 			case "enable and start relay":
@@ -1081,6 +1226,12 @@ func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken
 			err = setup.InstallCaddy(dnsProvider)
 		case "create service account":
 			err = setup.EnsureServiceAccount(setup.RelayUser, dataDir)
+		case "configure Caddy edge socket access":
+			var groupChanged bool
+			groupChanged, err = setup.EnsureCaddyEdgeGroupAccess()
+			if err == nil && groupChanged {
+				edgeReqs.GroupChanged = true
+			}
 		case "install binary":
 			if selfErr != nil {
 				err = fmt.Errorf("cannot locate the running binary: %v", selfErr)
@@ -1095,26 +1246,52 @@ func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken
 			err = setup.InstallEnvTo(deployDir, setup.DefaultCleanHostArtifacts.EnvFile)
 		case "install Caddyfile":
 			err = setup.InstallCaddyfile(deployDir)
+		case "install Caddy DNS-01 credential":
+			err = setup.InstallCaddyDNS01Env(dnsEnv, dns01TokenFile)
+			if err == nil {
+				edgeReqs.CredentialChanged = true
+			}
 		case "activate and reload Caddy":
-			err = setup.ActivateAndReloadCaddy()
+			err = setup.ActivateCaddyWithRequirements(edgeReqs)
 			if err == nil {
 				setup.MarkStarted("caddy")
+				if state != nil {
+					state.EdgeSocket = strings.TrimSpace(env.EdgeSocket)
+					if cerr := checkpointSetup(state, stageEdgeReady, map[string]string{
+						stageEdgeReady: time.Now().UTC().Format(time.RFC3339),
+					}); cerr != nil {
+						err = fmt.Errorf("Caddy edge activated, but checkpoint persistence failed: %w", cerr)
+					}
+				}
 			}
 		case "install systemd unit":
 			err = setup.InstallUnit(deployDir)
-			if err == nil && state != nil {
-				_ = checkpointSetup(state, stageSystemInstalled, map[string]string{
-					stageSystemInstalled: time.Now().UTC().Format(time.RFC3339),
-				})
+			if err == nil {
+				edgeReqs.UnitChanged = true
+				if state != nil {
+					instDigests, derr := computeInstalledArtifactDigests(deployDir)
+					if derr != nil {
+						err = fmt.Errorf("system installed, but installed artifact digest verification failed: %w", derr)
+					} else {
+						state.InstalledArtifactDigests = instDigests
+						if cerr := checkpointSetup(state, stageSystemInstalled, map[string]string{
+							stageSystemInstalled: time.Now().UTC().Format(time.RFC3339),
+						}); cerr != nil {
+							err = fmt.Errorf("system installed, but checkpoint persistence failed: %w", cerr)
+						}
+					}
+				}
 			}
 		case "enable and start relay":
-			err = setup.StartRelay()
+			err = setup.TransitionRelay(preState["ocliv-relay"].Active)
 			if err == nil {
 				setup.MarkStarted("ocliv-relay")
 				if state != nil {
-					_ = checkpointSetup(state, stageRelayReady, map[string]string{
+					if cerr := checkpointSetup(state, stageRelayReady, map[string]string{
 						stageRelayReady: time.Now().UTC().Format(time.RFC3339),
-					})
+					}); cerr != nil {
+						err = fmt.Errorf("relay transitioned, but checkpoint persistence failed: %w", cerr)
+					}
 				}
 			}
 		case "install and enable dynv6 refresh timer", "install and enable duckdns refresh timer":
@@ -1127,9 +1304,11 @@ func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken
 					setup.MarkStarted("ocliv-dns-refresh.timer")
 				}
 				if err == nil && state != nil {
-					_ = checkpointSetup(state, stageRefreshTimerReady, map[string]string{
+					if cerr := checkpointSetup(state, stageRefreshTimerReady, map[string]string{
 						stageRefreshTimerReady: time.Now().UTC().Format(time.RFC3339),
-					})
+					}); cerr != nil {
+						err = fmt.Errorf("DNS refresh timer enabled, but checkpoint persistence failed: %w", cerr)
+					}
 				}
 			}
 		default:
@@ -1225,7 +1404,12 @@ func runSetupBootstrap(d setup.Detection, hostname, deployDir, dataDir, dnsToken
 	}
 	_ = setup.CleanDNSRefreshTokenJournal(hostname, dataDir)
 	fmt.Printf("verify externally: from another network, curl -v https://%s/v1/agent/challenge (no -k)\n", hostname)
-	fmt.Printf("to add publishers: on each publisher machine, run `ocliv pair https://%s`, then approve here with `ocliv relay approve <CODE> --tenant <TENANT>`\n", hostname)
+	fmt.Printf("external reachability: not yet verified\n")
+	fmt.Printf("\nNext — connect a publisher machine:\n")
+	fmt.Printf("  1. On this computer:          ocliv device add --local\n")
+	fmt.Printf("  2. Another computer via SSH:  ocliv device add <user>@<host> --install\n")
+	fmt.Printf("  3. Without SSH (pairing):     on the publisher run `ocliv pair https://%s`,\n", hostname)
+	fmt.Printf("                                then approve here with `ocliv relay approve <CODE> --tenant <TENANT>`\n")
 	return apperr.ExitOK, true
 }
 

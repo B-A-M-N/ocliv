@@ -374,6 +374,8 @@ try:
         raise RuntimeError(f"soak publishers did not register both lanes (route_id={route_id!r}, public_host={public_host!r})")
 
     start = time.time()
+    soak_started_dt = datetime.datetime.now(datetime.timezone.utc)
+    soak_started_at = soak_started_dt.isoformat()
     drain_start_t = args.duration - eff_drain
     reconnected = False
     last_upstream_hit = 0
@@ -462,11 +464,28 @@ try:
         expired_still_pending_end = pc.execute(
             "SELECT COUNT(*) FROM pairing_requests WHERE status='pending' AND expires_at < ?", (now_iso,)
         ).fetchone()[0]
+        # OCL-R30-SOAK: the relay marks expired pending pairings 'expired' on its
+        # 10-minute authz maintenance tick (authzMaintenanceInterval), not the
+        # moment their TTL passes. A row that is expired-but-unmarked is dead
+        # authority (CountPendingPairingRequests and the limiter both ignore it);
+        # draining correctly requires no LIVE pending rows and no unexpected
+        # failures, not that the marking ticker has raced ahead of the clock.
+        live_pending_end = pc.execute(
+            "SELECT COUNT(*) FROM pairing_requests WHERE status='pending' AND expires_at >= ?", (now_iso,)
+        ).fetchone()[0]
         pc.close()
 
         t_now = int(time.time() - start)
+        proc = f"/proc/{relay.pid}"
+        with open(f"{proc}/stat", encoding="utf-8") as pf:
+            # Field 22 is process start time. The comm field can contain spaces.
+            start_ticks = int(pf.read().rsplit(")", 1)[1].split()[19])
+        sample_hash = sha256_file(f"{proc}/exe")
         sample = {
             "t": t_now,
+            "pid": relay.pid,
+            "process_start_ticks": start_ticks,
+            "exe_sha256": sample_hash,
             "in_warmup": t_now < eff_warmup,
             "in_drain": in_drain,
             "fds": fd_count,
@@ -534,6 +553,7 @@ try:
         "allowed_pending_max": allowed_pending_max,
         "pending_pairings_max": max(s["pending_pairings"] for s in samples) if samples else 0,
         "pending_pairings_end": samples[-1]["pending_pairings"] if samples else 0,
+        "live_pending_end": live_pending_end,
         "expired_still_pending_end": expired_still_pending_end,
     }
 
@@ -541,6 +561,9 @@ try:
         failures.append(f"relay exited prematurely (rc={relay.poll()})")
     if not samples or not all(s["process_ready"] for s in samples):
         failures.append("relay reported process_ready=False during soak")
+    if samples and any(s["process_start_ticks"] != samples[0]["process_start_ticks"]
+                       or s["exe_sha256"] != bin_sha for s in samples):
+        failures.append("relay runtime identity changed during soak")
     if counts["pair_unexpected_fail"] > 0 or counts["route_unexpected_fail"] > 0 or counts["dataplane_unexpected_fail"] > 0:
         failures.append(f"unexpected errors: {counts}")
     if counts["dataplane_ok_200"] < 1:
@@ -557,10 +580,14 @@ try:
     if stats["pending_pairings_max"] > allowed_pending_max:
         failures.append(f"pending_pairings exceeded derived bound: max={stats['pending_pairings_max']} > allowed={allowed_pending_max}")
     if eff_drain >= PAIRING_TTL_SEC:
-        if expired_still_pending_end > 0:
-            failures.append(f"drain failed: expired_still_pending={expired_still_pending_end} > 0")
-        if stats["pending_pairings_end"] > 2:
-            failures.append(f"drain failed: pending_pairings_end={stats['pending_pairings_end']} did not return near zero")
+        # Drain intent: no LIVE pending pairing remains at end-of-run. Rows that
+        # are past TTL but not yet marked by the relay's 10-minute maintenance
+        # ticker are dead authority (limiter + CountPendingPairingRequests both
+        # exclude them), so only genuinely live rows fail the drain.
+        if live_pending_end > 0:
+            failures.append(f"drain failed: live_pending={live_pending_end} > 0")
+        if live_pending_end > 2:
+            failures.append(f"drain failed: pending_pairings_end(live)={live_pending_end} did not return near zero")
     if stats["fds"]["max"] > fd_baseline + 24:
         failures.append(f"FD growth exceeded bound: baseline={fd_baseline} max={stats['fds']['max']}")
     if stats["wal_max_bytes"] > 32 * 1024 * 1024:
@@ -582,6 +609,13 @@ finally:
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
+    runtime_exe_sha256 = ""
+    try:
+        runtime_exe_sha256 = sha256_file(f"/proc/{relay.pid}/exe")
+        if runtime_exe_sha256 != bin_sha:
+            failures.append(f"soak relay /proc executable hash {runtime_exe_sha256} != candidate {bin_sha}")
+    except Exception as exc:
+        failures.append(f"cannot inspect soak relay executable identity: {exc}")
     relay.terminate()
     try:
         relay.wait(timeout=8)
@@ -609,13 +643,27 @@ counts["recovery_events"] = tracker.recovery_events
 counts["last_429_at"] = tracker.last_429_at
 counts["last_recovery_at"] = tracker.last_recovery_at
 
+soak_finished_dt = datetime.datetime.now(datetime.timezone.utc)
+soak_finished_at = soak_finished_dt.isoformat()
+observed_duration_sec = int((soak_finished_dt - soak_started_dt).total_seconds())
+runtime_identity = {
+    "candidate_commit": cand_commit,
+    "binary_sha256": bin_sha,
+    "exe_sha256": runtime_exe_sha256,
+    "pid": relay.pid,
+    "process_start_ticks": samples[0]["process_start_ticks"] if samples else None,
+}
+
 receipt = {
     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "release_gate": bool(args.release_gate),
     "candidate_commit": cand_commit,
     "binary_sha256": bin_sha,
     "schema_version": ver_info.get("schema_version"),
-    "duration_sec": args.duration,
+    "duration_sec": observed_duration_sec,
+    "started_at": soak_started_at,
+    "finished_at": soak_finished_at,
+    "runtime_identity": runtime_identity,
     "warmup_sec": eff_warmup,
     "drain_sec": eff_drain,
     "sample_interval_sec": args.sample_interval,

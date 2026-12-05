@@ -3,12 +3,10 @@
 package relay
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
-	"io"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,9 +16,6 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/authz"
 	"github.com/B-A-M-N/ocliv/internal/lease"
 	"github.com/B-A-M-N/ocliv/internal/metrics"
-	"github.com/B-A-M-N/ocliv/internal/protocol"
-	"github.com/B-A-M-N/ocliv/internal/proxy"
-	"github.com/B-A-M-N/ocliv/internal/transport"
 )
 
 // routeTarget is the authoritative routing decision for one request (D01).
@@ -45,7 +40,8 @@ type routeTarget struct {
 	// RouteID is the path-route identifier for managed authorization
 	// (AccessModeMCPManaged). Empty on the wildcard path; managed routes
 	// require path ingress because their token audience is route-scoped.
-	RouteID string
+	RouteID               string
+	PublicationGeneration int64
 	// MCPVerified reports that the path-route publication completed
 	// OAuth discovery verification and explicit activation (P0-A).
 	// Unverified publications deny the tool path but still serve the
@@ -55,6 +51,10 @@ type routeTarget struct {
 	// TenantID is the publication's tenant, used by managed
 	// authorization to scope grants and tokens.
 	TenantID string
+	// PubName is the canonical publication name (for example "ocliv-manage")
+	// used to gate management-specific OAuth scopes without ever elevating
+	// ordinary MCP publications (OCL-R11-019).
+	PubName string
 }
 
 // leaseHasPendingPublication reports whether the lease carries at
@@ -69,6 +69,26 @@ func (s *Server) leaseHasPendingPublication(leaseID string) bool {
 		return true
 	}
 	return n > 0
+}
+
+// isPublicationLiveForStream verifies that a managed publication has not been
+// disabled or revoked between admission and stream registration (OCL-R13-008).
+func (s *Server) isPublicationLiveForStream(tenantID, routeID string) bool {
+	if s.db == nil || tenantID == "" || routeID == "" {
+		return true
+	}
+	var desiredEnabled int
+	var revoked sql.NullString
+	err := s.db.SQL().QueryRow(
+		`SELECT desired_enabled, revoked_at FROM mcp_publications WHERE tenant_id=? AND route_id=?`,
+		tenantID, routeID,
+	).Scan(&desiredEnabled, &revoked)
+	if err != nil {
+		// In unit tests with synthetic routeTargets that have no mcp_publications
+		// row, sql.ErrNoRows does not indicate a disabled publication.
+		return err == sql.ErrNoRows
+	}
+	return !revoked.Valid && desiredEnabled != 0
 }
 
 // leaseExpired reports whether a routed lease has passed its TTL.
@@ -259,31 +279,81 @@ func (s *Server) managedPRMURL(routeID string) string {
 	return base + mcpWellKnownPrefix + routeID + "/mcp"
 }
 
-// writeManagedBearerChallenge answers a failed managed MCP authorization
-// with an RFC 6750 Bearer challenge whose resource_metadata parameter is
-// this route's RFC 9728 metadata URL, so a standards-shaped MCP client
-// can discover the Authorization Server and start OAuth instead of
-// dead-ending on a bare 401.
-//
-// The PARAMETER NAME is `resource_metadata` (RFC 9728 §5.1, and the MCP
-// 2025-11-25 authorization spec's "include the resource metadata URL in
-// the WWW-Authenticate HTTP header under `resource_metadata`"). It was
-// `resource_uri` before, which no client parses: the official SDK reads
-// `resource_metadata` and silently fell back to guessing the well-known
-// path, which happened to match Ocliv's own layout. A client that trusts
-// the challenge would have dead-ended.
-//
-// A MISSING credential is challenged without an error code; a PRESENTED
-// but invalid one carries error="invalid_token". The request is never
-// redirected to a generic unlock page: an API caller that follows a 302
-// would silently POST its bearer to an HTML form.
+func (s *Server) managedEnrollmentPRMURL(routeID, enrollCap string) string {
+	return s.managedPRMURL(routeID) + "/e/" + enrollCap
+}
+
 func (s *Server) writeManagedBearerChallenge(w http.ResponseWriter, r *http.Request, t *routeTarget) {
-	challenge := `Bearer resource_metadata="` + s.managedPRMURL(t.RouteID) + `"`
+	prmURL := s.managedPRMURL(t.RouteID)
+	if cap := enrollmentCapFromContext(r); cap != "" && s.authz != nil {
+		if enr, err := s.authz.Store().GetEnrollmentByCapHash(authz.HashSecret(cap), t.TenantID, t.RouteID); err == nil &&
+			enr.RevokedAt == nil &&
+			((enr.State == authz.EnrollmentStateOpen && time.Now().UTC().Before(enr.ExpiresAt)) ||
+				enr.State == authz.EnrollmentStateRedeemed) {
+			prmURL = s.managedEnrollmentPRMURL(t.RouteID, cap)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Pragma", "no-cache")
+		}
+	}
+	challenge := `Bearer resource_metadata="` + prmURL + `"`
 	if presentedBearer(r) != "" {
 		challenge += `, error="invalid_token", error_description="the access token is expired, revoked, or not valid for this route"`
 	}
 	w.Header().Set("WWW-Authenticate", challenge)
 	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+// recordManagedBearerRejectionObservation records an identity-bound lifecycle
+// observation when a managed bearer credential is rejected (OCL-R28-012).
+// Activity is not authority: the projection needs denial evidence, but a
+// rejection must never be attributed to an agent identity merely because the
+// presented credential CLAIMS that identity. Attribution happens only when
+// the credential is structurally attributable:
+//   - a well-formed agent key whose credential ID resolves to a live
+//     (tenant, route) agent credential — the embedded credential ID is a
+//     scoped identifier, not a bearer secret;
+//   - an enrollment-alias rejection (the alias binding itself is verified
+//     by the ingress path before this function runs).
+//
+// Otherwise the observation is recorded with an EMPTY client identity and
+// ResultCategory "denied", so the activity projection always has consistent
+// evidence without ever laundering an unverified claim into attribution.
+func (s *Server) recordManagedBearerRejectionObservation(t *routeTarget, r *http.Request) {
+	if s == nil || s.authz == nil || t == nil || t.RouteID == "" {
+		return
+	}
+	obs := authz.HostObservation{
+		TenantID:        t.TenantID,
+		RouteID:         t.RouteID,
+		CanonicalURL:    routeURLFor(s.mcpHost, s.mcpPort, t.RouteID),
+		ClientID:        "", // empty: no VERIFIED identity
+		ClientKind:      "generic",
+		Stage:           authz.StageClientMCPObserved,
+		TransportStatus: "ok",
+		ResultCategory:  "denied",
+		IsSynthetic:     authz.IsSyntheticProbeRequest(r),
+		ObservedAt:      time.Now().UTC(),
+	}
+	// OCL-R30-005: attempted identity is DISTINCT from authenticated
+	// identity, and its durable telemetry is an audit event, not an
+	// observation field. A structurally well-formed agent key whose
+	// embedded credential ID exists for this (tenant, route) records an
+	// "agent_admission"/"denied" audit entry naming the ATTEMPTED
+	// (non-secret) credential ID, and keeps ClientID empty: a wrong secret
+	// must never write activity into the victim agent's lifecycle
+	// projection (which keys on ClientID). Verified activity — observations
+	// written after successful admission — remains the only
+	// ClientID-attributed evidence.
+	if bearer, berr := authz.BearerFromRequest(r); berr == nil && authz.IsAgentKeyFormat(bearer) {
+		if credID := authz.AgentKeyCredentialID(bearer); credID != "" {
+			if cred, gerr := s.authz.Store().GetAgentCredential(credID, t.TenantID, t.RouteID); gerr == nil && cred != nil {
+				obs.ClientKind = "agent-credential"
+				s.db.Audit("visitor", t.TenantID, t.LeaseID, "agent_admission",
+					"denied", "agent credential bearer rejected; attempted_credential_id="+credID)
+			}
+		}
+	}
+	_ = s.authz.Store().RecordHostObservation(obs)
 }
 
 // presentedBearer returns the bearer credential the client actually sent
@@ -330,16 +400,30 @@ func (s *Server) serveRouted(w http.ResponseWriter, r *http.Request, t *routeTar
 			s.serveManagedAuthz(w, r, t, t.RouteID)
 			return
 		}
-		client, err := s.authorizeManaged(r, t.TenantID, t.RouteID)
+		principal, err := s.authorizeManaged(r, t.TenantID, t.RouteID)
+		if err == nil {
+			if cap := enrollmentCapFromContext(r); cap != "" {
+				ok, eerr := s.authz.Store().HasActiveEnrolledResource(principal.Subject, t.TenantID, t.RouteID, authz.HashSecret(cap))
+				if eerr != nil || !ok {
+					err = errors.New("bearer subject is not bound to this enrollment path")
+				}
+			}
+		}
 		if err != nil {
-			s.db.Audit("visitor", t.TenantID, t.LeaseID, "mcp_path", "denied", "managed bearer rejected")
+			if r.ProtoMajor == 1 && r.ContentLength != 0 {
+				// net/http otherwise drains an unread HTTP/1 request before
+				// sending its response. A stalled body must not defer denial.
+				w.Header().Set("Connection", "close")
+			}
 			s.writeManagedBearerChallenge(w, r, t)
+			// Send the denial before recording optional observation rows.
+			_ = http.NewResponseController(w).Flush()
+			s.recordManagedBearerRejectionObservation(t, r)
+			s.db.Audit("visitor", t.TenantID, t.LeaseID, "mcp_path", "denied", "managed bearer rejected")
 			return
 		}
-		// Extract ONLY the lightweight JSON-RPC method name (never arguments,
-		// secrets, or payloads) and restore r.Body verbatim so forwarding stays
-		// 100% protocol-transparent (OCL-004, OCL-009).
-		mcpMethod := peekMCPMethodName(r)
+		admittedAt := time.Now().UTC()
+		capture := observeMCPRequest(r)
 		mcpProto := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
 		isSynth := authz.IsSyntheticProbeRequest(r)
 		// The external bearer is stripped here; the relay-minted upstream
@@ -349,11 +433,23 @@ func (s *Server) serveRouted(w http.ResponseWriter, r *http.Request, t *routeTar
 		r.Header.Del("Authorization")
 		cw := &statusCaptureWriter{
 			ResponseWriter: w,
-			status:         http.StatusOK,
-			capturePreview: mcpMethod != "",
+			capturePreview: capture != nil,
+			requestCapture: capture,
 		}
-		s.serveProxied(cw, r, t, sess, false, false, client)
-		s.recordManagedMCPObservation(t, client, mcpMethod, mcpProto, isSynth, cw.status, cw.Header().Get("Content-Type"), cw.preview.Bytes())
+		cw.observation = func(exchangeID string, publisherGeneration uint64, complete bool) {
+			metadata := cw.requestMetadata()
+			s.recordManagedMCPObservationOutcome(t, mcpObservationOutcome{
+				clientID: principal.Subject, credentialKind: string(principal.CredentialKind),
+				method: metadata.method, protoVersion: mcpProto, exchangeID: exchangeID,
+				publisherGeneration: publisherGeneration, publicationGeneration: t.PublicationGeneration,
+				admittedAt: admittedAt, publicationIdentityAvailable: t.PublicationGeneration > 0, complete: complete,
+				requestFingerprint: metadata.fingerprint, requestClassified: metadata.classified,
+				responseCommitted: cw.responseCommitted, previewTruncated: cw.previewTruncated,
+				incremental: cw.responseEvidence(complete), isSynth: isSynth, statusCode: cw.status,
+				contentType: cw.Header().Get("Content-Type"), respPreview: cw.preview.Bytes(),
+			})
+		}
+		s.serveProxied(cw, r, t, sess, false, false, principal)
 		return
 	}
 	// Pending verification (P0-A): a publication that has not completed
@@ -564,350 +660,4 @@ func admittedSessionCurrent(cur, sess *Session, admittedGen uint64) bool {
 		return false
 	}
 	return cur == sess && cur.Generation == admittedGen
-}
-
-// serveProxied forwards one authorized request over a fresh yamux stream.
-// Admission control (budget) runs before stream creation (G02); every stream
-// is bound to one request, one lease, one generation (E02).
-func (s *Server) serveProxied(w http.ResponseWriter, r *http.Request, t *routeTarget, sess *Session, isPublic, viaCookie bool, managedSub ...string) {
-	// MCP-profile admission (P1-10): these requests bypass Ocliv visitor
-	// authentication, so a dedicated per-(source,lease) rate budget runs
-	// before any stream or budget-slot allocation. Uses the trusted-edge
-	// client identity (clientIP), never visitor-supplied identity; no
-	// application OAuth token is parsed here. Upstream authorization
-	// outcomes are opaque bytes to the relay and therefore not observable
-	// — only admission rejections are counted, separately from stream
-	// capacity (CapacityRejects) and credential failures.
-	if IsMCPMode(t.AccessMode) && !s.mcpAdmission.Allow("mcp:"+clientIP(r)+":"+t.LeaseID) {
-		metrics.Global.MCPAdmissionRejects.Add(1)
-		s.db.Audit("visitor", "", t.LeaseID, "admission", "denied", "mcp ingress rate limit")
-		http.Error(w, "too many requests", http.StatusTooManyRequests)
-		return
-	}
-	if err := proxy.CheckRequestSyntax(r); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	if err := proxy.CheckUpgradeSyntax(r); err != nil {
-		http.Error(w, "unsupported upgrade", http.StatusBadRequest)
-		return
-	}
-	isWS := proxy.IsWebSocketUpgrade(r)
-	if isWS {
-		// MCP profiles authenticate upstream, never at the relay: the
-		// Ocliv visitor header must not be demanded here (P0-B).
-		if !viaCookie && !isPublic && !IsMCPMode(t.AccessMode) && access.ExtractHeader(r) == "" {
-			http.Error(w, "visitor authorization required", http.StatusUnauthorized)
-			return
-		}
-		if err := access.CheckUpgradeOrigin(r, tunnelOrigin(r), !viaCookie); err != nil {
-			metrics.Global.VisitorAuthFails.Add(1)
-			http.Error(w, "websocket origin rejected", http.StatusForbidden)
-			return
-		}
-	}
-	if err := sess.Budget.TryAcquire(isWS); err != nil {
-		metrics.Global.CapacityRejects.Add(1)
-		s.db.Audit("visitor", "", t.LeaseID, "admission", "denied", "budget exceeded")
-		http.Error(w, "capacity exceeded", http.StatusServiceUnavailable)
-		return
-	}
-	defer sess.Budget.Release(isWS)
-	if isWS {
-		if !s.globalBudget.AdmitWS() {
-			metrics.Global.CapacityRejects.Add(1)
-			s.db.Audit("visitor", "", t.LeaseID, "admission", "denied", "global websocket capacity exceeded")
-			http.Error(w, "relay at capacity", http.StatusServiceUnavailable)
-			return
-		}
-		defer s.globalBudget.ReleaseWS()
-	} else {
-		if !s.globalBudget.AdmitHTTP() {
-			metrics.Global.CapacityRejects.Add(1)
-			s.db.Audit("visitor", "", t.LeaseID, "admission", "denied", "global http capacity exceeded")
-			http.Error(w, "relay at capacity", http.StatusServiceUnavailable)
-			return
-		}
-		defer s.globalBudget.ReleaseHTTP()
-	}
-
-	if sess.Yamux.IsClosed() {
-		http.Error(w, "agent offline", http.StatusServiceUnavailable)
-		return
-	}
-	stream, err := transport.OpenStream(sess.Yamux)
-	if err != nil {
-		metrics.Global.CapacityRejects.Add(1)
-		http.Error(w, "capacity exceeded", http.StatusServiceUnavailable)
-		return
-	}
-	defer stream.Close()
-
-	// Re-check identity at dispatch (P1-5): the live session must still
-	// be the admitted one — same object, same generation. A reconnect
-	// or replacement racing admission must not route this request's
-	// stream to a different agent generation (F13).
-	if cur, live := s.liveSession(t.LeaseID); !live || !admittedSessionCurrent(cur, sess, t.Generation) {
-		http.Error(w, "agent offline", http.StatusServiceUnavailable)
-		return
-	}
-	// Test-only barrier (P2-1): a test may replace the live session
-	// here to land exactly in the check-to-write window. The head
-	// below still binds the admitted generation, so the agent-side
-	// gate rejects the stale write; nothing here trusts the new
-	// session for this request.
-	if s.dispatchHold != nil {
-		s.dispatchHold()
-	}
-
-	reqID := newRequestID()
-	head := protocol.RequestHead{
-		Type: "request_head", Proto: protocol.Version, RequestID: reqID,
-		LeaseID: t.LeaseID, Generation: sess.Generation,
-		Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
-		Headers:  proxy.SanitizeVisitorHeaders(r.Header),
-		RemoteIP: clientIP(r), PubOrigin: tunnelOrigin(r),
-		BodyKnown: r.ContentLength >= 0, BodyLen: r.ContentLength,
-		UpgradeWS: isWS,
-	}
-	if cookies := proxy.AppCookies(r); cookies != "" {
-		head.Headers["Cookie"] = cookies
-	}
-	head.Headers["X-Forwarded-Host"] = strings.ToLower(r.Host)
-	head.Headers["X-Forwarded-Proto"] = publicScheme(r)
-	// Managed OAuth: the relay owns the upstream identity. These headers
-	// are injected AFTER SanitizeVisitorHeaders stripped any externally
-	// supplied value, so only relay-verified metadata reaches upstream.
-	if len(managedSub) > 0 && managedSub[0] != "" {
-		head.Headers["X-Ocliv-Upstream-Sub"] = managedSub[0]
-		head.Headers["X-Ocliv-Route"] = t.RouteID
-	}
-	rawHead, err := protocol.MarshalJSON(head)
-	if err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-	if err := protocol.WriteFrame(stream, protocol.FRequestHead, rawHead); err != nil {
-		http.Error(w, "agent unreachable", http.StatusBadGateway)
-		return
-	}
-	if isWS {
-		s.serveWebSocket(w, r, stream, reqID, t, sess)
-		return
-	}
-	s.serveHTTP(w, r, stream, reqID, t)
-}
-
-const maxObservationPreviewBytes = 16384
-
-type statusCaptureWriter struct {
-	http.ResponseWriter
-	status         int
-	wrote          bool
-	capturePreview bool
-	preview        bytes.Buffer
-}
-
-func (w *statusCaptureWriter) WriteHeader(code int) {
-	if !w.wrote {
-		w.status = code
-		w.wrote = true
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusCaptureWriter) Write(p []byte) (int, error) {
-	if !w.wrote {
-		w.status = http.StatusOK
-		w.wrote = true
-	}
-	if w.capturePreview && w.preview.Len() < maxObservationPreviewBytes {
-		rem := maxObservationPreviewBytes - w.preview.Len()
-		if len(p) <= rem {
-			_, _ = w.preview.Write(p)
-		} else {
-			_, _ = w.preview.Write(p[:rem])
-		}
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *statusCaptureWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
-}
-
-// peekMCPMethodName inspects up to 4 KiB of a JSON-RPC POST body FIRST to
-// extract ONLY the top-level "method" string without retaining parameters,
-// arguments, or secrets, then restores r.Body verbatim. It never trusts a
-// client-supplied MCP-Method header over the actual JSON-RPC body.
-func peekMCPMethodName(r *http.Request) string {
-	if r.Method == http.MethodPost && r.Body != nil &&
-		strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
-		const peekCap = 4096
-		orig := r.Body
-		buf, err := io.ReadAll(io.LimitReader(orig, peekCap))
-		r.Body = struct {
-			io.Reader
-			io.Closer
-		}{
-			Reader: io.MultiReader(bytes.NewReader(buf), orig),
-			Closer: orig,
-		}
-		if err == nil && len(buf) > 0 {
-			var env struct {
-				Method string `json:"method"`
-			}
-			if json.Unmarshal(buf, &env) == nil && strings.TrimSpace(env.Method) != "" {
-				return strings.TrimSpace(env.Method)
-			}
-		}
-		return ""
-	}
-	return ""
-}
-
-// parseMCPJSONRPCResult inspects a bounded JSON or SSE response preview to
-// distinguish transport-level HTTP 200 from an actual JSON-RPC result vs error.
-// No raw response payloads are ever persisted.
-func parseMCPJSONRPCResult(contentType string, raw []byte) (resultObj map[string]any, hasRPCError bool, parsed bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, false, false
-	}
-	decodeEnv := func(b []byte) (map[string]any, bool, bool) {
-		var env map[string]any
-		if json.Unmarshal(b, &env) != nil || env == nil {
-			return nil, false, false
-		}
-		if errVal, hasErr := env["error"]; hasErr && errVal != nil {
-			return nil, true, true
-		}
-		if resVal, hasRes := env["result"]; hasRes {
-			resMap, _ := resVal.(map[string]any)
-			return resMap, false, true
-		}
-		return nil, false, false
-	}
-	if strings.Contains(strings.ToLower(contentType), "text/event-stream") || bytes.HasPrefix(trimmed, []byte("event:")) || bytes.HasPrefix(trimmed, []byte("data:")) {
-		for _, line := range bytes.Split(trimmed, []byte("\n")) {
-			line = bytes.TrimSpace(line)
-			if !bytes.HasPrefix(line, []byte("data:")) {
-				continue
-			}
-			payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-			if res, isErr, ok := decodeEnv(payload); ok {
-				return res, isErr, true
-			}
-		}
-		return nil, false, false
-	}
-	return decodeEnv(trimmed)
-}
-
-func mcpResultAdvertisesEvents(res map[string]any) bool {
-	if len(res) == 0 {
-		return false
-	}
-	caps, ok := res["capabilities"].(map[string]any)
-	if !ok || len(caps) == 0 {
-		return false
-	}
-	if ev, ok := caps["events"]; ok && ev != nil {
-		if b, isBool := ev.(bool); isBool {
-			return b
-		}
-		return true
-	}
-	if exp, ok := caps["experimental"].(map[string]any); ok {
-		if ev, ok := exp["events"]; ok && ev != nil {
-			if b, isBool := ev.(bool); isBool {
-				return b
-			}
-			return true
-		}
-	}
-	return false
-}
-
-// recordManagedMCPObservation records privacy-safe external host observations
-// for authorized managed MCP requests without storing any payloads or tokens
-// (OCL-009). Transport status is recorded separately from validated JSON-RPC
-// protocol outcomes so HTTP 200 JSON-RPC errors are never reported as success.
-func (s *Server) recordManagedMCPObservation(t *routeTarget, clientID, method, protoVersion string, isSynth bool, statusCode int, contentType string, respPreview []byte) {
-	if s.authz == nil || t == nil || t.RouteID == "" {
-		return
-	}
-	transportStatus := "ok"
-	resultCat := "ok"
-	if statusCode < 200 || statusCode >= 300 {
-		transportStatus = "error"
-		resultCat = "error"
-	}
-	var (
-		rpcRes   map[string]any
-		rpcErr   bool
-		rpcValid bool
-	)
-	if transportStatus == "ok" && method != "" && len(respPreview) > 0 {
-		rpcRes, rpcErr, rpcValid = parseMCPJSONRPCResult(contentType, respPreview)
-		if rpcErr {
-			resultCat = "error"
-		}
-	}
-	clientKind := "generic"
-	if isSynth || clientID == authz.DiagnosticProbeSubject {
-		isSynth = true
-		clientKind = "synthetic-probe"
-	} else if c, err := s.authz.Store().GetClient(clientID); err == nil && c != nil {
-		clientKind = authz.ClassifyClientKind(c.RedirectURIs, false)
-	}
-	var pubGen int64
-	_ = s.db.SQL().QueryRow(`SELECT state_generation FROM mcp_publications WHERE route_id=? AND tenant_id=?`, t.RouteID, t.TenantID).Scan(&pubGen)
-
-	obs := authz.HostObservation{
-		TenantID:              t.TenantID,
-		RouteID:               t.RouteID,
-		CanonicalURL:          routeURLFor(s.mcpHost, s.mcpPort, t.RouteID),
-		ClientID:              clientID,
-		ClientKind:            clientKind,
-		ProtocolVersion:       protoVersion,
-		PublicationGeneration: pubGen,
-		Stage:                 authz.StageClientMCPObserved,
-		TransportStatus:       transportStatus,
-		ResultCategory:        resultCat,
-		IsSynthetic:           isSynth,
-		ObservedAt:            time.Now().UTC(),
-	}
-	_ = s.authz.Store().RecordHostObservation(obs)
-
-	if transportStatus != "ok" || resultCat != "ok" || !rpcValid {
-		return
-	}
-	switch method {
-	case "server/discover", "initialize":
-		if mcpResultAdvertisesEvents(rpcRes) {
-			obs.Stage = authz.StageEventsDiscoveryObserved
-			_ = s.authz.Store().RecordHostObservation(obs)
-		}
-	case "events/list":
-		if _, hasEvents := rpcRes["events"].([]any); hasEvents {
-			obs.Stage = authz.StageEventsDiscoveryObserved
-			_ = s.authz.Store().RecordHostObservation(obs)
-		}
-	case "events/subscribe":
-		subID, _ := rpcRes["subscriptionId"].(string)
-		if subID == "" {
-			subID, _ = rpcRes["id"].(string)
-		}
-		if strings.TrimSpace(subID) != "" {
-			obs.Stage = authz.StageEventsSubscriptionObserved
-			_ = s.authz.Store().RecordHostObservation(obs)
-		}
-	}
 }

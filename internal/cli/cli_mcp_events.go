@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -53,8 +57,43 @@ type PublicationContext struct {
 	LocalBackend   string
 }
 
-var retiredFunnelHosts = map[string]bool{
-	"pop-os.tail8d285a.ts.net": true,
+//go:embed retired_relay_sha256.txt
+var retiredRelayFingerprints string
+
+var retiredDNSLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func canonicalRelayHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+func checkRetiredRelayHost(host string) error {
+	host = canonicalRelayHost(host)
+	if host == "" {
+		return fmt.Errorf("relay hostname is empty")
+	}
+	fingerprint := sha256.Sum256([]byte(host))
+	if hex.EncodeToString(fingerprint[:]) == strings.TrimSpace(retiredRelayFingerprints) {
+		return fmt.Errorf("refusing retired relay hostname")
+	}
+	config := strings.TrimSpace(os.Getenv("OCLIV_RETIRED_RELAY_HOSTS"))
+	if config == "" {
+		return nil
+	}
+	for _, value := range strings.Split(config, ",") {
+		retired := canonicalRelayHost(value)
+		if len(retired) > 253 {
+			return fmt.Errorf("OCLIV_RETIRED_RELAY_HOSTS requires a comma-separated list of DNS hostnames")
+		}
+		for _, label := range strings.Split(retired, ".") {
+			if !retiredDNSLabel.MatchString(label) {
+				return fmt.Errorf("OCLIV_RETIRED_RELAY_HOSTS requires a comma-separated list of DNS hostnames")
+			}
+		}
+		if host == retired {
+			return fmt.Errorf("refusing retired relay hostname")
+		}
+	}
+	return nil
 }
 
 // normalizeOrigin returns scheme://host[:port] in lowercase.
@@ -72,9 +111,8 @@ func validateRelayTarget(rawURL string) (string, error) {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "", fmt.Errorf("invalid relay URL %q", rawURL)
 	}
-	host := strings.ToLower(u.Hostname())
-	if retiredFunnelHosts[host] {
-		return "", fmt.Errorf("refusing retired Funnel relay host %q", host)
+	if err := checkRetiredRelayHost(u.Hostname()); err != nil {
+		return "", err
 	}
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), nil
 }
@@ -90,9 +128,9 @@ func (pc PublicationContext) validateRegistrationResponse(routeID, routeURL, rou
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return fmt.Errorf("relay returned invalid public route URL %q", routeURL)
 	}
-	host := strings.ToLower(u.Hostname())
-	if retiredFunnelHosts[host] {
-		return fmt.Errorf("relay returned retired Funnel host in route URL %q", routeURL)
+	host := canonicalRelayHost(u.Hostname())
+	if err := checkRetiredRelayHost(u.Hostname()); err != nil {
+		return err
 	}
 	wantPath := "/r/" + routeID + "/mcp"
 	if u.Path != wantPath {
@@ -105,7 +143,7 @@ func (pc PublicationContext) validateRegistrationResponse(routeID, routeURL, rou
 	// public route hostname must match the relay's hostname unless an
 	// explicit split-host relay is used; reject obvious cross-origin drift.
 	if ru, err := url.Parse(pc.RelayURL); err == nil {
-		rhost := strings.ToLower(ru.Hostname())
+		rhost := canonicalRelayHost(ru.Hostname())
 		if rhost != "" && rhost != "127.0.0.1" && rhost != "::1" && rhost != "localhost" && host != rhost {
 			// Allow relay.<domain> -> <domain> if same base domain, otherwise reject.
 			if !strings.HasSuffix(rhost, "."+host) && !strings.HasSuffix(host, "."+rhost) {

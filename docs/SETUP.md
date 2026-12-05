@@ -134,7 +134,7 @@ install -o ocliv -g ocliv -m 0600 /dev/null /etc/ocliv/dynv6.token
 # paste the dynv6 HTTP token into that file (no trailing newline needed)
 
 # 2. Explicit opt-in: without this env file the service fails closed.
-printf 'OCLIV_DNS_HOST=bamnlabs.dynv6.net\n' | sudo tee /etc/ocliv/dns-refresh.env
+printf 'OCLIV_DNS_HOST=relay.example.net\n' | sudo tee /etc/ocliv/dns-refresh.env
 sudo chmod 600 /etc/ocliv/dns-refresh.env
 
 # 3. Install the units (shipped in packaging/systemd, inert by default)

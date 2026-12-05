@@ -73,6 +73,7 @@ type authzFlags struct {
 	tenant        string
 	route         string
 	client        string
+	challenge     string
 	name          string
 	redirect      string
 	refreshPolicy string
@@ -80,6 +81,8 @@ type authzFlags struct {
 	asJSON        bool
 	direct        bool
 	confidential  bool
+	deny          bool
+	legacyPairing bool
 }
 
 // authzFlagSpec lists the flags a subcommand accepts and which are required.
@@ -156,6 +159,28 @@ func parseAuthzFlags(argv []string, spec authzFlagSpec) (*authzFlags, error) {
 			seen[name] = "true"
 			continue
 		}
+		if name == "deny" {
+			if hasVal {
+				return nil, fmt.Errorf("--deny does not take a value")
+			}
+			if f.deny {
+				return nil, fmt.Errorf("--deny given twice")
+			}
+			f.deny = true
+			seen[name] = "true"
+			continue
+		}
+		if name == "legacy-pairing" {
+			if hasVal {
+				return nil, fmt.Errorf("--legacy-pairing does not take a value")
+			}
+			if f.legacyPairing {
+				return nil, fmt.Errorf("--legacy-pairing given twice")
+			}
+			f.legacyPairing = true
+			seen[name] = "true"
+			continue
+		}
 		if !hasVal {
 			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "-") {
 				return nil, fmt.Errorf("--%s requires a value", name)
@@ -179,6 +204,8 @@ func parseAuthzFlags(argv []string, spec authzFlagSpec) (*authzFlags, error) {
 			f.route = val
 		case "client":
 			f.client = val
+		case "challenge":
+			f.challenge = val
 		case "name":
 			f.name = val
 		case "redirect":
@@ -347,23 +374,61 @@ func authzAudit(st *authz.SQLStore, tenant, route, client, action, result, detai
 	}
 }
 
-// cmdAuthzApprove approves a registered client for a tenant + route and
-// issues the pairing secret the client must present to obtain a code, or
-// activates a direct grant (--direct) that skips the pairing consent form.
+// cmdAuthzApprove approves (or denies) a pending authorization transaction via
+// canonical native transaction-bound approval (--challenge ID [--deny]) with
+// zero pairing secrets (OCL-PAIR-001). Legacy pairing-secret issuance requires
+// explicit --legacy-pairing; direct bypass requires explicit --direct.
 func cmdAuthzApprove(argv []string) int {
-	spec := authzSpecFor("tenant", "route", "client", "direct")
-	spec.required["client"] = true
+	spec := authzSpecFor("tenant", "route", "client", "challenge", "deny", "direct", "legacy-pairing")
 	f, ferr := parseAuthzFlags(argv, spec)
 	if ferr != nil {
 		fmt.Fprintln(os.Stderr, "error: "+ferr.Error())
 		return apperr.ExitCLIValidation
 	}
-	dataDir, client, tenant, route, direct := f.dataDir, f.client, f.tenant, f.route, f.direct
+	dataDir, client, tenant, route, challenge, direct, deny, legacyPairing := f.dataDir, f.client, f.tenant, f.route, f.challenge, f.direct, f.deny, f.legacyPairing
 	// Tenant and route must be named explicitly. Approving by client alone
 	// could silently cover several grants; ambiguity is an error, never a
 	// guess.
 	if tenant == "" || route == "" {
 		fmt.Fprintln(os.Stderr, "--tenant and --route are required: a client may have grants on several routes, and an ambiguous approval is never guessed")
+		return apperr.ExitCLIValidation
+	}
+	if challenge != "" {
+		if client != "" || direct || legacyPairing {
+			fmt.Fprintln(os.Stderr, "error: --challenge cannot be combined with --client, --direct, or --legacy-pairing")
+			return apperr.ExitCLIValidation
+		}
+		db, err := authzOpen(dataDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+err.Error())
+			return apperr.ExitInternal
+		}
+		defer db.Close()
+		st := authz.NewSQLStore(db.SQL())
+		cons, err := st.DecideConsentTransaction(challenge, tenant, route, "local-relay-operator", !deny)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: "+err.Error())
+			return apperr.ExitInternal
+		}
+		if deny {
+			authzAudit(st, tenant, route, cons.ClientID, "consent-deny", "ok", "native transaction denied")
+			fmt.Printf("denied authorization transaction %s for tenant=%s route=%s (client=%s, stage=OPERATOR_DENIED)\n", cons.Challenge, tenant, route, cons.ClientID)
+		} else {
+			authzAudit(st, tenant, route, cons.ClientID, "consent-approve", "ok", "native transaction approved")
+			fmt.Printf("approved authorization transaction %s for tenant=%s route=%s (client=%s, stage=AWAITING_BROWSER_COMPLETION)\n", cons.Challenge, tenant, route, cons.ClientID)
+		}
+		return apperr.ExitOK
+	}
+	if deny {
+		fmt.Fprintln(os.Stderr, "error: --deny requires --challenge <ID>")
+		return apperr.ExitCLIValidation
+	}
+	if client == "" {
+		fmt.Fprintln(os.Stderr, "error: --challenge <ID> is required for native approval (or --client <ID> with --direct / --legacy-pairing)")
+		return apperr.ExitCLIValidation
+	}
+	if !direct && !legacyPairing {
+		fmt.Fprintln(os.Stderr, "error: --client requires explicit --legacy-pairing or --direct; for canonical secret-free approval use --challenge <ID> (or `ocliv service approve <name> --challenge <ID>`)")
 		return apperr.ExitCLIValidation
 	}
 	db, err := authzOpen(dataDir)

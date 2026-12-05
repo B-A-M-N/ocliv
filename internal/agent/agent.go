@@ -24,15 +24,27 @@ import (
 
 // Attached is the relay's session confirmation.
 type Attached struct {
-	Type       string `json:"type"`
-	SessionID  string `json:"session_id"`
-	LeaseID    string `json:"lease_id"`
-	Hostname   string `json:"hostname"`
-	Generation uint64 `json:"generation"`
-	AccessMode string `json:"access_mode"`
-	URL        string `json:"url"`
-	ExpiresAt  string `json:"expires_at,omitempty"`
-	ShareURL   string `json:"share_url,omitempty"`
+	Type         string   `json:"type"`
+	SessionID    string   `json:"session_id"`
+	LeaseID      string   `json:"lease_id"`
+	Hostname     string   `json:"hostname"`
+	Generation   uint64   `json:"generation"`
+	AccessMode   string   `json:"access_mode"`
+	URL          string   `json:"url"`
+	ExpiresAt    string   `json:"expires_at,omitempty"`
+	ShareURL     string   `json:"share_url,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+}
+
+// HasCapability reports whether capName was symmetrically negotiated with the
+// relay for this attached session (OCL-R14-008).
+func (a Attached) HasCapability(capName string) bool {
+	for _, c := range a.Capabilities {
+		if c == capName {
+			return true
+		}
+	}
+	return false
 }
 
 // Runner holds agent runtime state.
@@ -49,7 +61,7 @@ type Runner struct {
 	Upstream      string // Host to present locally (D09)
 	IngressSecret []byte // Optional 0600 shared secret for signing ocliv-ingress-v2 assertions to local management MCPs
 	OnAttach      func(a Attached)
-	OnState       func(state string) // CONNECTED / RECONNECTING
+	OnState       func(state string) // CONNECTED / RECONNECTING / CLOSED
 	OnRenewal     func(status LeaseRenewalStatus)
 	HTTP          *http.Client // test hook: local upstream client
 	WSURL         string       // test hook: ws base for upgrades (unused, raw TCP used)
@@ -214,6 +226,14 @@ func (rn *Runner) Run(ctx context.Context) error {
 	// Release the shared loopback pool at true shutdown; reconnects
 	// reuse it.
 	defer rn.closeIdleLocalConns()
+	// OCL-R18-009: Emit CLOSED on every terminal runner exit (context
+	// cancellation, permanent error, or shutdown) so attachment evidence is
+	// deterministically invalidated across all terminal boundaries.
+	defer func() {
+		if rn.OnState != nil {
+			rn.OnState("CLOSED")
+		}
+	}()
 	var rs reconnectState
 	for {
 		// No attachment has happened yet in this iteration: a

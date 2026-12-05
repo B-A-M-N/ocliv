@@ -58,10 +58,10 @@ func TestNonWSUpgradeRejected(t *testing.T) {
 	}
 }
 
-// TestTrailersRejected: trailers cannot be delivered intact (headers are
-// already committed upstream), so a trailered response must be aborted,
-// never silently completed as if whole (E12).
-func TestTrailersRejected(t *testing.T) {
+// TestTrailersForwardedIntact verifies end-to-end response trailer forwarding
+// (OCL-R13-005): declared trailer names are announced via Trailer before
+// committing public headers, and final trailer values arrive intact after body EOF.
+func TestTrailersForwardedIntact(t *testing.T) {
 	app := startLocalApp(t)
 	defer app.srv.Close()
 	h := newHarness(t)
@@ -73,9 +73,13 @@ func TestTrailersRejected(t *testing.T) {
 	resp := h.visitorReq(t, "GET", "/trailers", nil, authedHeaders(cookie))
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
-	// The agent aborts announced-trailer responses before committing, so
-	// the relay cannot deliver a body it can never complete: 502.
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("trailered response: want 502 got %d body=%q", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("trailered response: want 200 got %d body=%q", resp.StatusCode, body)
+	}
+	if string(body) != "partial-body" {
+		t.Fatalf("trailered response body: want %q got %q", "partial-body", string(body))
+	}
+	if got := resp.Trailer.Get("X-Checksum"); got != "abc123" {
+		t.Fatalf("trailered response X-Checksum trailer: want %q got %q (trailers=%v)", "abc123", got, resp.Trailer)
 	}
 }

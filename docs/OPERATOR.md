@@ -124,6 +124,35 @@ key. Revoking a key denies its management plane (list/delete return
 403) and tombstones its publications — revival requires a fresh
 authorized publish, never a resume.
 
+## Agent API keys
+
+Private connections authenticate through interactive OAuth. Autonomous
+agents that cannot run a browser authenticate with an agent API key
+issued by the publisher:
+
+```sh
+ocliv connect agent create SERVICE --label NAME [--ttl SECONDS] [--days N]
+ocliv connect agent list SERVICE
+ocliv connect agent status SERVICE CREDENTIAL_ID
+ocliv connect agent rotate SERVICE CREDENTIAL_ID   # previous key dies immediately
+ocliv connect agent revoke SERVICE CREDENTIAL_ID   # access denied at once
+```
+
+Two connection types per service:
+
+| Connection type | Auth | Endpoint |
+| --- | --- | --- |
+| Private connection URL | Interactive OAuth | Single-use enrollment URL |
+| Agent API key | Noninteractive `Authorization: Bearer ocliv_ak_...` | Canonical MCP endpoint (`.../r/<route>/mcp`) |
+
+An agent key is not a provider inference key, not a publisher
+enrollment key, and not an Ocliv admin credential: it authenticates one
+agent to one service route with `mcp:tools` scope only, under a bounded
+TTL (default 30 days, minimum 60 seconds, maximum 365 days). The raw
+key is displayed exactly once at issuance or rotation; only its
+SHA-256 digest is stored. Rotation or revocation terminates streams
+authenticated by the previous key.
+
 ## Local readiness probing (Domain A)
 
 Apps that do not answer usefully at `/` get an explicit probe contract
@@ -183,6 +212,14 @@ The restored image takes effect at the next relay start; a running
 relay keeps its pre-restore handle until restart. Writes between
 restore and restart are lost — stop first, restore, start.
 
+### Upgrade from V28 to V29
+
+Validate a fresh online backup and rehearse migration on an isolated copy with the exact signed relay executable. Preserve the backup and checksum before scheduling any live restart. V29 changes the durable observation format. An older relay cannot safely reopen a migrated database. Follow the guarded recovery procedure when a restore is required.
+
+### Check managed runtime convergence
+
+After an authorized upgrade, compare the running relay and publisher executables with the intended signed artifacts. For managed services, use `ocliv service status NAME --json` to inspect desired, applied, and observed configuration generations, plus runtime and attachment verification. A reachable service can still be awaiting generation proof. The Control Center renders that distinction and offers **Repair** to run reconciliation. Verify the permanent publication ID and URL after recovery.
+
 ## Audit retention (H04, Stage 6/A2)
 
 Every denied request writes an `audit_events` row. The relay prunes
@@ -201,8 +238,8 @@ Do not represent single-node operation as highly available (H09).
 
 One public relay serves all publishers; publishers need no DNS, ports,
 or certificates of their own. Host-specific walkthroughs:
-[home host behind a router](/home/bamn/ocliv/docs/HOME-HOST.md) ·
-[VPS with a public IP](/home/bamn/ocliv/docs/VPS.md).
+[home host behind a router](HOME-HOST.md) ·
+[VPS with a public IP](VPS.md).
 On a host with a public IP and a domain you control:
 
 1. DNS: one `A`/`AAAA` record for the relay hostname (e.g.
@@ -244,7 +281,7 @@ Proves the relay path over the real public internet without a domain
 or open ports. Funnel is a throwaway edge, not a product dependency:
 it terminates public TLS itself, so SNI/Host consistency at the
 Funnel→Caddy hop stays NOT VERIFIED (proven once in
-[Gate 3](/home/bamn/ocliv/docs/qualification/GATE3-PUBLIC-FUNNEL.md);
+[Gate 3](qualification/GATE3-PUBLIC-FUNNEL.md);
 relay-side exact-Host checks still enforced and PASS).
 
 Rule: Funnel runs **on the relay host** — it publishes that machine's
@@ -280,14 +317,14 @@ Prerequisites: Tailscale on all machines; Caddy on the relay laptop;
 this repo's `ocliv` binary copied to the laptop (no Go toolchain needed
 there: `GOOS=linux GOARCH=amd64 go build -o ocliv-linux-amd64 ./cmd/ocliv`).
 
-### Role 1 — relay laptop (here: 10.9.66.20)
+### Role 1 — relay laptop
 
 ```
 mkdir -p "$HOME/ocliv-lab" && chmod 700 "$HOME/ocliv-lab"
 ./ocliv relay serve --listen=127.0.0.1:8080 --domain=ocliv.test --data="$HOME/ocliv-lab"
 ```
 
-In another terminal, stage Caddy with [Caddyfile.tailnet](/home/bamn/ocliv/packaging/caddy/Caddyfile.tailnet)
+In another terminal, stage Caddy with [Caddyfile.tailnet](../packaging/caddy/Caddyfile.tailnet)
 (bound to the laptop's Tailscale IP, `tls internal`). `STAGING_BIND` has
 no default and Caddy refuses to adapt without it — export the laptop's
 Tailscale IPv4 first (`export STAGING_BIND=$(tailscale ip -4)`), then
@@ -322,7 +359,7 @@ curl -i --cacert ./ocliv-root.crt \
 Expect 401/302 with zero hits on the local app. Authorized access uses
 the unlock link from the agent output, in a browser trusting the lab CA
 and resolving `demo.t.ocliv.test`. Run the checks in
-[tests/staging](/home/bamn/ocliv/tests/staging/README.md):
+[tests/staging](../tests/staging/README.md):
 `check-edge.sh`, then `check-forwarding.sh` (needs `UNLOCK_URL`
 exported), then `check-recovery.sh`.
 
@@ -331,3 +368,19 @@ exported), then `check-recovery.sh`.
 `update-ca-certificates --fresh` after removing the lab CA file;
 revert `/etc/hosts`; `ocliv relay revoke` + stop relay/Caddy. Staging
 trust is lab-only and must not linger.
+
+
+### Retired relays during an upgrade
+
+The publisher and plugin builder continue to deny the historically retired
+relay even when the environment variable is absent. The built-in check uses
+a hostname fingerprint, so existing profiles need no denylist migration.
+Enter any additional retired hostnames as a comma-separated
+`OCLIV_RETIRED_RELAY_HOSTS` value in the publisher's service environment
+and the plugin build environment. Preserve existing additions when replacing
+the executable. For a generated user unit, use a systemd service drop-in
+so later unit regeneration keeps the policy.
+
+Use bare DNS hostnames. Matching ignores case and a final DNS dot. A
+malformed list stops publication and release plugin packaging before either
+operation can contact or embed a relay.

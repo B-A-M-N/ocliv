@@ -13,7 +13,7 @@ description: |
 
 # Ocliv operate
 
-Repo: `/home/bamn/ocliv` (`AGENTS.md` is the binding contract).
+Repo: `~/ocliv` (`AGENTS.md` is the binding contract).
 Never mutate production without an explicit operator decision.
 
 ## Current release behavior (Schema V24)

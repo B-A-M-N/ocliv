@@ -14,7 +14,7 @@ import (
 )
 
 func TestControlCenterSecuritySessionCSRFOriginHostAndOperatorApprovals(t *testing.T) {
-	seedEnrolledProfileForTest(t, "https://bamnlabs.duckdns.org")
+	seedEnrolledProfileForTest(t, "https://relay.example.com")
 	k, keyID, err := loadKeyForProfile(config.ActiveProfile())
 	if err != nil {
 		t.Fatalf("loadKeyForProfile: %v", err)
@@ -33,10 +33,10 @@ func TestControlCenterSecuritySessionCSRFOriginHostAndOperatorApprovals(t *testi
 		LocalURL:      "http://127.0.0.1:8765/mcp",
 		Auth:          "ocliv-managed",
 		Profile:       config.ActiveProfile(),
-		RelayURL:      "https://bamnlabs.duckdns.org",
+		RelayURL:      "https://relay.example.com",
 		DesiredState:  config.DesiredEnabled,
-		PublicationID: "jr8x2Txyoa1jPs22CROuBQ",
-		PublicURL:     "https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp",
+		PublicationID: "fixture-publication-1",
+		PublicURL:     "https://relay.example.com/r/fixture-publication-1/mcp",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -45,9 +45,9 @@ func TestControlCenterSecuritySessionCSRFOriginHostAndOperatorApprovals(t *testi
 	ops := serviceOps{
 		mgmtCall: func(_ string, _ *identity.KeyPair, _, method, path string) (int, []byte, error) {
 			if method == http.MethodGet && path == "/v1/agent/mcp-routes" {
-				return http.StatusOK, []byte(`{"publications":[{"route_id":"jr8x2Txyoa1jPs22CROuBQ","pub_name":"agentgateway","profile":"managed-oauth","url":"https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp","publication_state":"VERIFIED","desired_enabled":true,"host_binding":"VALID","admission":"READY","admission_reason":"READY"}]}`), nil
+				return http.StatusOK, []byte(`{"publications":[{"route_id":"fixture-publication-1","pub_name":"agentgateway","profile":"managed-oauth","url":"https://relay.example.com/r/fixture-publication-1/mcp","publication_state":"VERIFIED","desired_enabled":true,"host_binding":"VALID","admission":"READY","admission_reason":"READY"}]}`), nil
 			}
-			if method == http.MethodPost && path == "/v1/agent/mcp-routes/jr8x2Txyoa1jPs22CROuBQ/authz/consents/cns_live_1/approve" {
+			if method == http.MethodPost && path == "/v1/agent/mcp-routes/fixture-publication-1/authz/consents/cns_live_1/approve" {
 				approvedTx = true
 				return http.StatusOK, []byte(`{"challenge":"cns_live_1","client_id":"cli_1","decision":"approved"}`), nil
 			}
@@ -55,7 +55,7 @@ func TestControlCenterSecuritySessionCSRFOriginHostAndOperatorApprovals(t *testi
 		},
 	}
 
-	cc, err := newControlCenterServer("127.0.0.1:43210", "https://bamnlabs.duckdns.org", k, keyID, ops)
+	cc, err := newControlCenterServer("127.0.0.1:43210", "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("newControlCenterServer: %v", err)
 	}

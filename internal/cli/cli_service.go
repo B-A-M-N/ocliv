@@ -1,22 +1,16 @@
 package cli
 
 import (
-	"bufio"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/B-A-M-N/ocliv/internal/agent"
@@ -49,15 +43,17 @@ const (
 )
 
 type serviceStopResult struct {
-	Name                string `json:"name"`
-	Stopped             bool   `json:"stopped"`
-	RemoteDisabled      bool   `json:"remote_disabled"`
-	RemoteDisableStatus string `json:"remote_disable_status"` // CONFIRMED | UNCONFIRMED | NOT_APPLICABLE
-	LocalStopped        bool   `json:"local_stopped"`
-	State               string `json:"state"`
-	PublicationID       string `json:"publication_id,omitempty"`
-	RetainedURL         string `json:"retained_url,omitempty"`
-	Detail              string `json:"detail,omitempty"`
+	Name                       string `json:"name"`
+	OperationID                string `json:"operation_id,omitempty"`
+	Stopped                    bool   `json:"stopped"`
+	RemoteDisabled             bool   `json:"remote_disabled"`
+	RemoteDisableStatus        string `json:"remote_disable_status"` // CONFIRMED | UNCONFIRMED | NOT_APPLICABLE
+	LocalStopped               bool   `json:"local_stopped"`
+	DurableSettlementConfirmed bool   `json:"durable_settlement_confirmed"`
+	State                      string `json:"state"`
+	PublicationID              string `json:"publication_id,omitempty"`
+	RetainedURL                string `json:"retained_url,omitempty"`
+	Detail                     string `json:"detail,omitempty"`
 }
 
 // serviceOps isolates external interactions (systemd --user, relay mgmt, probes)
@@ -147,139 +143,6 @@ func requireUserContext(cmdName string, allowRoot bool) error {
 		return fmt.Errorf("refusing to run user-level `ocliv %s` as root (run as your normal user, or pass --allow-root)", cmdName)
 	}
 	return nil
-}
-
-// normalizeManagedBackendConfig resolves and validates managed backend paths
-// consistently for both `service add` and `service update` (P1-10).
-func normalizeManagedBackendConfig(execBin, workDir, envFile string) (string, string, string, error) {
-	if execBin != "" {
-		if !filepath.IsAbs(execBin) {
-			resolved, err := exec.LookPath(execBin)
-			if err != nil {
-				return "", "", "", fmt.Errorf("managed executable %q not found on PATH: %w", execBin, err)
-			}
-			execBin = resolved
-		}
-		abs, err := filepath.Abs(execBin)
-		if err != nil {
-			return "", "", "", fmt.Errorf("invalid executable path %q: %w", execBin, err)
-		}
-		execBin = abs
-	}
-	if workDir != "" {
-		abs, err := filepath.Abs(workDir)
-		if err != nil {
-			return "", "", "", fmt.Errorf("invalid --workdir %q: %w", workDir, err)
-		}
-		workDir = abs
-	}
-	if envFile != "" {
-		abs, err := filepath.Abs(envFile)
-		if err != nil {
-			return "", "", "", fmt.Errorf("invalid --env-file %q: %w", envFile, err)
-		}
-		envFile = abs
-	}
-	return execBin, workDir, envFile, nil
-}
-
-// loadBackendEnvFileStrict reads a configured backend env file via O_NOFOLLOW,
-// failing closed if the file is missing, unreadable, symlinked, or malformed,
-// and merges entries deterministically over baseEnv without duplicates (P1-11).
-func loadBackendEnvFileStrict(path string, baseEnv []string) ([]string, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("opening configured backend env-file %s: %w", path, err)
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat backend env-file %s: %w", path, err)
-	}
-	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("backend env-file %s must be a regular file", path)
-	}
-	if st.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("backend env-file %s has unsafe mode %04o (want 0600)", path, st.Mode().Perm())
-	}
-	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
-		if int(sys.Uid) != os.Geteuid() {
-			return nil, fmt.Errorf("backend env-file %s is owned by uid %d (want %d)", path, sys.Uid, os.Geteuid())
-		}
-	}
-	const maxBackendEnvBytes = 1 << 20 // 1 MiB cap
-	raw, err := io.ReadAll(io.LimitReader(f, maxBackendEnvBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("reading backend env-file %s: %w", path, err)
-	}
-	if len(raw) > maxBackendEnvBytes {
-		return nil, fmt.Errorf("backend env-file %s exceeds maximum size (%d bytes)", path, maxBackendEnvBytes)
-	}
-	if strings.ContainsRune(string(raw), '\x00') {
-		return nil, fmt.Errorf("backend env-file %s contains NUL byte", path)
-	}
-	overrides := map[string]string{}
-	var order []string
-	for idx, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimRight(line, "\r")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq <= 0 {
-			return nil, fmt.Errorf("backend env-file %s line %d: expected KEY=VALUE", path, idx+1)
-		}
-		k := strings.TrimSpace(line[:eq])
-		v := line[eq+1:]
-		if !isValidEnvKey(k) {
-			return nil, fmt.Errorf("backend env-file %s line %d: invalid env key %q", path, idx+1, k)
-		}
-		if _, exists := overrides[k]; !exists {
-			order = append(order, k)
-		}
-		overrides[k] = v
-	}
-	// Replace existing baseEnv keys deterministically; append new keys in order.
-	out := make([]string, 0, len(baseEnv)+len(order))
-	replaced := map[string]bool{}
-	for _, entry := range baseEnv {
-		if eq := strings.IndexByte(entry, '='); eq > 0 {
-			k := entry[:eq]
-			if v, ok := overrides[k]; ok {
-				if !replaced[k] {
-					out = append(out, k+"="+v)
-					replaced[k] = true
-				}
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	for _, k := range order {
-		if !replaced[k] {
-			out = append(out, k+"="+overrides[k])
-		}
-	}
-	return out, nil
-}
-
-func isValidEnvKey(k string) bool {
-	if k == "" {
-		return false
-	}
-	for i := 0; i < len(k); i++ {
-		c := k[i]
-		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isAlpha {
-			return false
-		}
-		if !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
 }
 
 func cmdService(argv []string) int {
@@ -831,39 +694,44 @@ func cmdServiceUpdate(argv []string) int {
 		}
 		newExec, newWorkDir, newEnvFile = normExec, normWD, normEnv
 	}
-	updated, err := store.UpdateCAS(name, rec.Revision, func(r *config.ServiceRecord) error {
-		targetChanged := false
-		if newLocal != "" && newLocal != r.LocalURL {
-			r.LocalURL = newLocal
-			targetChanged = true
-		}
-		if newExec != "" && newExec != r.BackendExec {
-			r.BackendExec = newExec
-			targetChanged = true
-		}
-		if newWorkDir != "" && newWorkDir != r.BackendWorkDir {
-			r.BackendWorkDir = newWorkDir
-			targetChanged = true
-		}
-		if newEnvFile != "" && newEnvFile != r.BackendEnvFile {
-			r.BackendEnvFile = newEnvFile
-			targetChanged = true
-		}
-		if hasExecArgs {
-			r.BackendArgs = newExecArgs
-			targetChanged = true
-		}
-		if newRelay != "" && newRelay != r.RelayURL {
-			r.RelayURL = newRelay
-			targetChanged = true
-		}
-		if targetChanged {
-			if r.ConfigGeneration <= 0 {
-				r.ConfigGeneration = 1
+	var updated config.ServiceRecord
+	err = withServiceOperationLock(prof, name, func() error {
+		var err error
+		updated, err = store.UpdateCAS(name, rec.Revision, func(r *config.ServiceRecord) error {
+			targetChanged := false
+			if newLocal != "" && newLocal != r.LocalURL {
+				r.LocalURL = newLocal
+				targetChanged = true
 			}
-			r.ConfigGeneration++
-		}
-		return nil
+			if newExec != "" && newExec != r.BackendExec {
+				r.BackendExec = newExec
+				targetChanged = true
+			}
+			if newWorkDir != "" && newWorkDir != r.BackendWorkDir {
+				r.BackendWorkDir = newWorkDir
+				targetChanged = true
+			}
+			if newEnvFile != "" && newEnvFile != r.BackendEnvFile {
+				r.BackendEnvFile = newEnvFile
+				targetChanged = true
+			}
+			if hasExecArgs {
+				r.BackendArgs = newExecArgs
+				targetChanged = true
+			}
+			if newRelay != "" && newRelay != r.RelayURL {
+				r.RelayURL = newRelay
+				targetChanged = true
+			}
+			if targetChanged {
+				if r.ConfigGeneration <= 0 {
+					r.ConfigGeneration = 1
+				}
+				r.ConfigGeneration++
+			}
+			return nil
+		})
+		return err
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -898,14 +766,19 @@ type serviceStartRequest struct {
 }
 
 type serviceStartOutcome struct {
-	Record      config.ServiceRecord
-	Status      ServiceStatusReport
-	Persistence PersistenceVerification
+	OperationID            string
+	Record                 config.ServiceRecord
+	Status                 ServiceStatusReport
+	Persistence            PersistenceVerification
+	ConfigurationApplied   bool
+	CurrentRuntimeVerified bool
+	PendingVerification    bool
 }
 
-// startHostedService executes the full service startup state machine without
-// writing to stdout, so callers (`ocliv service start` vs `ocliv host --json`)
-// own presentation strictly.
+// startHostedService is an adapter over the canonical cross-process operation
+// coordinator (executeCoordinatedStart) without writing to stdout, so callers
+// (`ocliv service start` vs `ocliv host --json` vs Control Center) own
+// presentation strictly (OCL-R10-002, OCL-R10-008).
 func startHostedService(req serviceStartRequest, ops serviceOps) (serviceStartOutcome, int, error) {
 	var out serviceStartOutcome
 	name := req.Name
@@ -969,268 +842,7 @@ func startHostedService(req serviceStartRequest, ops serviceOps) (serviceStartOu
 		return out, startServiceForeground(rec), nil
 	}
 
-	fence := serviceFence(name)
-	fence.Lock()
-	defer fence.Unlock()
-
-	// Re-read under fence for CAS accuracy.
-	rec, ok, err = store.Get(name)
-	if err != nil || !ok {
-		return out, apperr.ExitCLIValidation, fmt.Errorf("unknown service %q", name)
-	}
-
-	// Explicit legacy/incomplete identity binding: prove authenticated ownership
-	// before binding missing HostedServiceIdentity fields, and reject future schemas.
-	if err := validateIdentitySchemaVersion(rec); err != nil {
-		return out, apperr.ExitAuth, fmt.Errorf("service start: %w", err)
-	}
-	if identityNeedsBinding(rec) {
-		migrated, merr := migrateLegacyServiceIdentity(store, rec, k, keyID, relayURL, ops)
-		if merr != nil {
-			return out, apperr.ExitAuth, fmt.Errorf("service start: %w", merr)
-		}
-		rec = migrated
-	}
-	if oerr := verifyServiceIdentityOwnership(rec, keyID, relayURL); oerr != nil {
-		return out, apperr.ExitAuth, fmt.Errorf("service start: %w", oerr)
-	}
-	out.Record = rec
-
-	// 1. Provision user-level supervisor units & 0600 env file.
-	if ops.provision != nil {
-		if perr := ops.provision(rec, ops); perr != nil {
-			_, _ = store.UpdateCAS(rec.Name, 0, func(r *config.ServiceRecord) error {
-				r.LastFailure = perr.Error()
-				return nil
-			})
-			return out, apperr.ExitInternal, fmt.Errorf("service start: supervisor provisioning failed: %w", perr)
-		}
-	}
-
-	// 2. Persist a durable startup transition with a monotonic generation BEFORE
-	//    launching any managed backend, so cmdServiceRunBackend only runs for an
-	//    authorized startup transition and concurrent disable can fence it.
-	prevDesired := rec.DesiredState
-	startedRec, err := store.UpdateCAS(rec.Name, rec.Revision, func(r *config.ServiceRecord) error {
-		if r.DesiredState != config.DesiredEnabled {
-			r.DesiredState = config.DesiredStarting
-		}
-		r.StartupGeneration++
-		r.LastFailure = ""
-		r.LastRecoveryAction = ""
-		return nil
-	})
-	if err != nil {
-		return out, apperr.ExitInternal, err
-	}
-	rec = startedRec
-	out.Record = rec
-	startGen := rec.StartupGeneration
-
-	rollbackStartup := func(failMsg, recovery string, stopBackend, disableRemote bool) {
-		if stopBackend && rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-			_, _ = ops.systemctl("stop", rec.BackendUnit)
-		}
-		if disableRemote && prevDesired != config.DesiredEnabled && rec.PublicationID != "" {
-			_, _, _ = ops.mgmtCall(relayURL, k, keyID, http.MethodPost, "/v1/agent/mcp-routes/"+rec.PublicationID+"/disable")
-		}
-		_, _ = store.UpdateCAS(rec.Name, 0, func(r *config.ServiceRecord) error {
-			// Never overwrite a concurrent explicit disable.
-			if r.DesiredState != config.DesiredDisabled && r.StartupGeneration == startGen && prevDesired != config.DesiredEnabled {
-				r.DesiredState = prevDesired
-			}
-			r.LastFailure = failMsg
-			if recovery != "" {
-				r.LastRecoveryAction = recovery
-			}
-			return nil
-		})
-	}
-
-	// 3. If managed backend, enable and start it under the active startup generation.
-	backendStartedByUs := false
-	if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-		if outStr, berr := ops.systemctl("enable", rec.BackendUnit); berr != nil {
-			if req.RequirePersistence {
-				msg := fmt.Sprintf("could not enable backend unit %s for reboot persistence: %v (%s)", rec.BackendUnit, berr, strings.TrimSpace(outStr))
-				rollbackStartup(msg, "verify systemd user session and retry", false, false)
-				return out, apperr.ExitInternal, fmt.Errorf("service start: %s", msg)
-			}
-			fmt.Fprintf(os.Stderr, "warning: could not enable backend unit %s for reboot persistence: %v (%s)\n", rec.BackendUnit, berr, strings.TrimSpace(outStr))
-		}
-		if outStr, berr := ops.systemctl("start", rec.BackendUnit); berr != nil {
-			msg := fmt.Sprintf("managed backend %s failed: %v (%s)", rec.BackendUnit, berr, strings.TrimSpace(outStr))
-			rollbackStartup(msg, "check `systemctl --user status "+rec.BackendUnit+"` and retry", false, false)
-			return out, apperr.ExitLocalTarget, fmt.Errorf("service start: %s", msg)
-		}
-		backendStartedByUs = true
-	}
-
-	// 4. Validate local backend reachability before mutating relay state.
-	if len(rec.StdioCmd) == 0 {
-		target, _, err := localTargetFromURL(rec.LocalURL)
-		if err != nil {
-			rollbackStartup(err.Error(), "", backendStartedByUs, false)
-			return out, apperr.ExitCLIValidation, err
-		}
-		var perr error
-		attempts := 1
-		if rec.BackendMode == config.BackendManaged {
-			attempts = 20
-		}
-		for i := 0; i < attempts; i++ {
-			perr = ops.probeLoc(target, 2*time.Second)
-			if perr == nil {
-				break
-			}
-			if _, gerr := checkStartupGenerationCurrent(store, name, startGen); gerr != nil {
-				rollbackStartup(gerr.Error(), "", backendStartedByUs, false)
-				return out, apperr.ExitAuth, fmt.Errorf("service start: %w", gerr)
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
-		if perr != nil {
-			msg := fmt.Sprintf("local backend unreachable at %s: %v", target, perr)
-			rollbackStartup(msg, "ensure the local backend is listening and retry `ocliv service start "+name+"`", backendStartedByUs, false)
-			return out, apperr.ExitLocalTarget, fmt.Errorf("service start: %s", msg)
-		}
-	}
-
-	// 5. Recheck startup generation BEFORE mutating remote publication state.
-	freshRec, gerr := checkStartupGenerationCurrent(store, name, startGen)
-	if gerr != nil {
-		if backendStartedByUs && rec.BackendUnit != "" {
-			_, _ = ops.systemctl("stop", rec.BackendUnit)
-		}
-		return out, apperr.ExitAuth, fmt.Errorf("service start: %w", gerr)
-	}
-	rec = freshRec
-
-	// 6. Enable publication on relay if it already exists.
-	if rec.PublicationID != "" {
-		st, body, callErr := ops.mgmtCall(relayURL, k, keyID, http.MethodPost, "/v1/agent/mcp-routes/"+rec.PublicationID+"/enable")
-		if callErr != nil {
-			msg := fmt.Sprintf("relay enable failed: %v", callErr)
-			rollbackStartup(msg, "check relay connectivity and retry", backendStartedByUs, false)
-			return out, apperr.ExitRelayTLS, fmt.Errorf("service start: %s", msg)
-		}
-		if st != http.StatusOK && st != http.StatusNotFound {
-			msg := fmt.Sprintf("relay enable returned %d: %s", st, strings.TrimSpace(string(body)))
-			rollbackStartup(msg, "", backendStartedByUs, false)
-			return out, apperr.ExitAuth, fmt.Errorf("service start: %s", msg)
-		}
-	}
-
-	// 7. Commit DesiredEnabled via CAS, fenced on StartupGeneration and non-disabled state.
-	updated, err := store.UpdateCAS(rec.Name, rec.Revision, func(r *config.ServiceRecord) error {
-		if r.DesiredState == config.DesiredDisabled {
-			return fmt.Errorf("concurrent disable committed during startup for %q", name)
-		}
-		if r.StartupGeneration != startGen {
-			return fmt.Errorf("startup generation superseded for %q", name)
-		}
-		r.DesiredState = config.DesiredEnabled
-		r.LastRecoveryAction = ""
-		return nil
-	})
-	if err != nil {
-		if backendStartedByUs && rec.BackendUnit != "" {
-			_, _ = ops.systemctl("stop", rec.BackendUnit)
-		}
-		if prevDesired != config.DesiredEnabled && rec.PublicationID != "" {
-			_, _, _ = ops.mgmtCall(relayURL, k, keyID, http.MethodPost, "/v1/agent/mcp-routes/"+rec.PublicationID+"/disable")
-		}
-		return out, apperr.ExitAuth, err
-	}
-	rec = updated
-	out.Record = rec
-
-	// 8. Enable publisher for persistence and verify configuration when requested.
-	if outStr, eerr := ops.systemctl("enable", rec.SystemdUnit); eerr != nil {
-		if req.RequirePersistence {
-			msg := fmt.Sprintf("could not enable publisher unit %s for reboot persistence: %v (%s)", rec.SystemdUnit, eerr, strings.TrimSpace(outStr))
-			rollbackStartup(msg, "verify systemd user session and retry", backendStartedByUs, true)
-			return out, apperr.ExitInternal, fmt.Errorf("service start: %s", msg)
-		}
-		fmt.Fprintf(os.Stderr, "warning: could not enable publisher unit %s for reboot persistence: %v (%s)\n", rec.SystemdUnit, eerr, strings.TrimSpace(outStr))
-	}
-	if req.RequirePersistence {
-		pv := verifyRebootPersistence(rec, ops)
-		out.Persistence = pv
-		if !pv.PersistenceConfigured {
-			rollbackStartup("persistence configuration check failed: "+pv.FailureReason, "fix persistence prerequisites and retry", backendStartedByUs, true)
-			return out, apperr.ExitInternal, fmt.Errorf("service start: persistence configuration check failed: %s", pv.FailureReason)
-		}
-	} else if u := strings.TrimSpace(os.Getenv("USER")); u != "" {
-		if lout, lerr := runLoginctl(ops, "show-user", u, "-p", "Linger", "--value"); lerr == nil {
-			if strings.TrimSpace(lout) == "no" {
-				if _, eerr := runLoginctl(ops, "enable-linger", u); eerr != nil {
-					fmt.Fprintf(os.Stderr, "warning: systemd user lingering is disabled for %q; service will stop on logout unless you run `sudo loginctl enable-linger %s`\n", u, u)
-				}
-			}
-		}
-	}
-
-	// 9. Start (or controlled-restart if ConfigGeneration advanced on an active unit)
-	//    the publisher unit; on failure roll back desired state.
-	needRebindRestart := rec.ConfigGeneration > rec.AppliedConfigGeneration &&
-		inspectUnit(rec.SystemdUnit, ops).ActiveState == "active"
-	if needRebindRestart && rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-		_, _ = ops.systemctl("restart", rec.BackendUnit)
-	}
-	startAction := "start"
-	if needRebindRestart {
-		startAction = "restart"
-	}
-	if outStr, err := ops.systemctl(startAction, rec.SystemdUnit); err != nil {
-		msg := fmt.Sprintf("systemd %s %s failed: %v (%s)", startAction, rec.SystemdUnit, err, outStr)
-		rollbackStartup(msg, "run `ocliv service start "+name+" --foreground` or check `systemctl --user status "+rec.SystemdUnit+"`", backendStartedByUs, true)
-		return out, apperr.ExitInternal, fmt.Errorf("service start: %s", msg)
-	}
-
-	// 10. Verify readiness (bounded poll so unit has time to register and bind).
-	var rep ServiceStatusReport
-	for attempt := 0; attempt < 15; attempt++ {
-		rep = inspectServiceStatus(rec, k, keyID, ops)
-		if rep.State == ServiceStateServing || rep.State == ServiceStateFaulted || rep.State == ServiceStateRevoked {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	out.Status = rep
-	if finalRec, uerr := store.UpdateCAS(rec.Name, 0, func(r *config.ServiceRecord) error {
-		if rep.PublicationID != "" {
-			r.PublicationID = rep.PublicationID
-			if r.Identity != nil {
-				r.Identity.PublicationID = rep.PublicationID
-			}
-		}
-		if rep.LeaseID != "" {
-			r.LeaseID = rep.LeaseID
-		}
-		if rep.PublicURL != "" {
-			r.PublicURL = rep.PublicURL
-		}
-		if rep.StateGeneration > 0 {
-			r.StateGeneration = rep.StateGeneration
-		}
-		if rep.State == ServiceStateServing {
-			if r.ConfigGeneration <= 0 {
-				r.ConfigGeneration = 1
-			}
-			r.AppliedConfigGeneration = r.ConfigGeneration
-			r.LastVerifiedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			r.LastFailure = ""
-		}
-		return nil
-	}); uerr == nil {
-		out.Record = finalRec
-	}
-
-	if rep.State == ServiceStateServing || (!req.WaitReady && rep.State == ServiceStateStarting) {
-		return out, apperr.ExitOK, nil
-	}
-	return out, apperr.ExitInternal, fmt.Errorf("service %q did not reach serving state (state=%s health=%s)", rec.Name, rep.State, rep.Health)
+	return executeCoordinatedStart(store, req, k, keyID, relayURL, ops)
 }
 
 func cmdServiceStart(argv []string, ops serviceOps) int {
@@ -1275,119 +887,17 @@ func cmdServiceStart(argv []string, ops serviceOps) int {
 	return code
 }
 
-func buildHTTPPublisherArgs(rec config.ServiceRecord) ([]string, error) {
-	target, _, err := localTargetFromURL(rec.LocalURL)
-	if err != nil {
-		return nil, err
-	}
-	host, port, err := net.SplitHostPort(target)
-	if err != nil || port == "" {
-		return nil, fmt.Errorf("invalid local HTTP target %q: missing port", rec.LocalURL)
-	}
-	args := []string{port, "--name", canonicalHTTPLabel(rec.Name), "--persistent"}
-	if host != "" && host != "127.0.0.1" && host != "localhost" {
-		args = append(args, "--upstream-host", host)
-	}
-	if rec.RelayURL != "" {
-		args = append(args, "--relay", rec.RelayURL)
-	}
-	if rec.Auth == "public" {
-		args = append(args, "--public")
-	}
-	return args, nil
-}
-
-func startServiceForeground(rec config.ServiceRecord) int {
-	if rec.Profile != "" && rec.Profile != "default" {
-		_ = os.Setenv("OCLIV_PROFILE", rec.Profile)
-	}
-	if rec.Type == "mcp" {
-		args := []string{"--auth", rec.Auth, "--name", rec.Name}
-		if rec.RelayURL != "" {
-			args = append(args, "--relay", rec.RelayURL)
-		}
-		if len(rec.StdioCmd) > 0 {
-			args = append(args, "--stdio", "--")
-			args = append(args, rec.StdioCmd...)
-		} else {
-			args = append(args, "--local", rec.LocalURL)
-		}
-		return runMCPPublish(args, false)
-	}
-	args, err := buildHTTPPublisherArgs(rec)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return apperr.ExitCLIValidation
-	}
-	return cmdTunnel(args)
-}
-
-func cmdServiceRunPublisher(argv []string) int {
-	var name, profile string
-	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--name" || strings.HasPrefix(argv[i], "--name=") {
-			v, ok := mcpFlagValue(argv, &i, "name")
-			if !ok {
-				return apperr.ExitCLIValidation
-			}
-			name = v
-		} else if argv[i] == "--profile" || strings.HasPrefix(argv[i], "--profile=") {
-			v, ok := mcpFlagValue(argv, &i, "profile")
-			if !ok {
-				return apperr.ExitCLIValidation
-			}
-			profile = v
-		}
-	}
-	if name == "" {
-		fmt.Fprintln(os.Stderr, "usage: ocliv service run-publisher --name NAME [--profile PROFILE]")
-		return apperr.ExitCLIValidation
-	}
-	if profile == "" {
-		profile = config.ActiveProfile()
-	}
-	store, err := openServicesForProfile(profile)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return apperr.ExitInternal
-	}
-	rec, ok, err := store.Get(name)
-	if err != nil || !ok {
-		fmt.Fprintf(os.Stderr, "unknown service %q in profile %q\n", name, profile)
-		return apperr.ExitCLIValidation
-	}
-	if rec.DesiredState != config.DesiredEnabled {
-		fmt.Fprintf(os.Stderr, "service %q desired state is %q (must be enabled); refusing to publish\n", name, rec.DesiredState)
-		return apperr.ExitAuth
-	}
-	if len(rec.StdioCmd) == 0 && rec.LocalURL == "" {
-		fmt.Fprintf(os.Stderr, "service %q has neither stdio command nor local URL\n", name)
-		return apperr.ExitCLIValidation
-	}
-	if k, keyID, kerr := loadKeyForProfile(profile); kerr == nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go func() {
-			// Give the foreground publisher time to complete its initial
-			// tunnel attachment and persist its lease before periodic
-			// reconciliation evaluates health (avoiding a T=0 self-restart).
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(30 * time.Second):
-			}
-			_ = runServiceReconcilerLoop(ctx, store, name, k, keyID, defaultServiceOps(), 30*time.Second)
-		}()
-	}
-	return startServiceForeground(rec)
-}
-
 func cmdServiceReconcile(argv []string, ops serviceOps) int {
 	if len(argv) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ocliv service reconcile NAME [--json]")
+		fmt.Fprintln(os.Stderr, "usage: ocliv service reconcile NAME [--json] [--repair-backend [--restart-backend --expect-revision=N]]")
 		return apperr.ExitCLIValidation
 	}
 	name := argv[0]
+	for _, option := range argv[1:] {
+		if option == "--repair-backend" {
+			return cmdServiceBackendRepair(name, argv[1:], ops)
+		}
+	}
 	jsonOut := false
 	for _, a := range argv[1:] {
 		if a == "--json" {
@@ -1421,84 +931,6 @@ func cmdServiceReconcile(argv []string, ops serviceOps) int {
 	}
 	if rerr != nil {
 		fmt.Fprintln(os.Stderr, rerr)
-		return apperr.ExitInternal
-	}
-	return apperr.ExitOK
-}
-
-// cmdServiceRunBackend executes a managed backend with exact argument
-// boundaries via exec.CommandContext (never flattened through a shell).
-func cmdServiceRunBackend(argv []string) int {
-	var name, profile string
-	for i := 0; i < len(argv); i++ {
-		if argv[i] == "--name" || strings.HasPrefix(argv[i], "--name=") {
-			v, ok := mcpFlagValue(argv, &i, "name")
-			if !ok {
-				return apperr.ExitCLIValidation
-			}
-			name = v
-		} else if argv[i] == "--profile" || strings.HasPrefix(argv[i], "--profile=") {
-			v, ok := mcpFlagValue(argv, &i, "profile")
-			if !ok {
-				return apperr.ExitCLIValidation
-			}
-			profile = v
-		}
-	}
-	if name == "" {
-		fmt.Fprintln(os.Stderr, "usage: ocliv service run-backend --name NAME [--profile PROFILE]")
-		return apperr.ExitCLIValidation
-	}
-	if profile == "" {
-		profile = config.ActiveProfile()
-	}
-	store, err := openServicesForProfile(profile)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return apperr.ExitInternal
-	}
-	rec, ok, err := store.Get(name)
-	if err != nil || !ok {
-		fmt.Fprintf(os.Stderr, "unknown service %q in profile %q\n", name, profile)
-		return apperr.ExitCLIValidation
-	}
-	if rec.BackendMode != config.BackendManaged || rec.BackendExec == "" {
-		fmt.Fprintf(os.Stderr, "service %q is not a managed backend\n", name)
-		return apperr.ExitCLIValidation
-	}
-	allowedToRun := rec.DesiredState == config.DesiredEnabled ||
-		(rec.DesiredState == config.DesiredStarting && rec.StartupGeneration > 0)
-	if !allowedToRun {
-		fmt.Fprintf(os.Stderr, "service %q desired state is %q (must be enabled or starting with valid generation); refusing to start managed backend\n", name, rec.DesiredState)
-		return apperr.ExitAuth
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	cmd := exec.CommandContext(ctx, rec.BackendExec, rec.BackendArgs...)
-	if rec.BackendWorkDir != "" {
-		cmd.Dir = rec.BackendWorkDir
-	}
-	if rec.BackendEnvFile != "" {
-		env, eerr := loadBackendEnvFileStrict(rec.BackendEnvFile, os.Environ())
-		if eerr != nil {
-			// P1-11: configured env-file is REQUIRED; fail closed if missing/unreadable/malformed.
-			fmt.Fprintln(os.Stderr, "backend env-file error: "+eerr.Error())
-			return apperr.ExitCLIValidation
-		}
-		cmd.Env = env
-	}
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			// Intentional shutdown via SIGTERM/SIGINT from systemd or operator.
-			return apperr.ExitOK
-		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode()
-		}
-		fmt.Fprintln(os.Stderr, err)
 		return apperr.ExitInternal
 	}
 	return apperr.ExitOK
@@ -1646,119 +1078,7 @@ func restartHostedServiceInProfile(profile, name string, ops serviceOps) (servic
 		rec = migrated
 	}
 
-	fence := serviceFence(name)
-	fence.Lock()
-	defer fence.Unlock()
-
-	if ops.provision != nil {
-		if perr := ops.provision(rec, ops); perr != nil {
-			return out, apperr.ExitInternal, fmt.Errorf("service restart: supervisor provisioning failed: %w", perr)
-		}
-	}
-	// Fence every systemd side effect against concurrent stop/disable across processes.
-	checkStillEnabled := func() error {
-		fresh, fok, ferr := store.Get(name)
-		if ferr != nil || !fok || fresh.DesiredState != config.DesiredEnabled {
-			return fmt.Errorf("concurrent stop/disable committed during restart for %q", name)
-		}
-		return nil
-	}
-	if err := checkStillEnabled(); err != nil {
-		return out, apperr.ExitAuth, err
-	}
-	if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-		if outStr, berr := ops.systemctl("restart", rec.BackendUnit); berr != nil {
-			return out, apperr.ExitLocalTarget, fmt.Errorf("service restart: backend %s failed: %v (%s)", rec.BackendUnit, berr, strings.TrimSpace(outStr))
-		}
-		if err := checkStillEnabled(); err != nil {
-			_, _ = ops.systemctl("stop", rec.BackendUnit)
-			return out, apperr.ExitAuth, err
-		}
-	}
-	if len(rec.StdioCmd) == 0 && ops.probeLoc != nil {
-		target, _, lerr := localTargetFromURL(rec.LocalURL)
-		if lerr != nil {
-			return out, apperr.ExitCLIValidation, lerr
-		}
-		var perr error
-		attempts := 1
-		if rec.BackendMode == config.BackendManaged {
-			attempts = 20
-		}
-		for i := 0; i < attempts; i++ {
-			perr = ops.probeLoc(target, 2*time.Second)
-			if perr == nil {
-				break
-			}
-			if err := checkStillEnabled(); err != nil {
-				if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-					_, _ = ops.systemctl("stop", rec.BackendUnit)
-				}
-				return out, apperr.ExitAuth, err
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
-		if perr != nil {
-			return out, apperr.ExitLocalTarget, fmt.Errorf("service restart: local backend unreachable at %s: %w", target, perr)
-		}
-	}
-	if err := checkStillEnabled(); err != nil {
-		if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-			_, _ = ops.systemctl("stop", rec.BackendUnit)
-		}
-		return out, apperr.ExitAuth, err
-	}
-	if outStr, serr := ops.systemctl("restart", rec.SystemdUnit); serr != nil {
-		return out, apperr.ExitInternal, fmt.Errorf("service restart: systemd restart %s failed: %v (%s)", rec.SystemdUnit, serr, strings.TrimSpace(outStr))
-	}
-	if err := checkStillEnabled(); err != nil {
-		_, _ = ops.systemctl("stop", rec.SystemdUnit)
-		if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-			_, _ = ops.systemctl("stop", rec.BackendUnit)
-		}
-		return out, apperr.ExitAuth, err
-	}
-	var rep ServiceStatusReport
-	for attempt := 0; attempt < 15; attempt++ {
-		rep = inspectServiceStatus(rec, k, keyID, ops)
-		if rep.State == ServiceStateServing || rep.State == ServiceStateFaulted || rep.State == ServiceStateRevoked {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	out.Status = rep
-	if finalRec, uerr := store.UpdateCAS(rec.Name, 0, func(r *config.ServiceRecord) error {
-		if rep.PublicationID != "" {
-			r.PublicationID = rep.PublicationID
-			if r.Identity != nil {
-				r.Identity.PublicationID = rep.PublicationID
-			}
-		}
-		if rep.LeaseID != "" {
-			r.LeaseID = rep.LeaseID
-		}
-		if rep.PublicURL != "" {
-			r.PublicURL = rep.PublicURL
-		}
-		if rep.StateGeneration > 0 {
-			r.StateGeneration = rep.StateGeneration
-		}
-		if rep.State == ServiceStateServing {
-			if r.ConfigGeneration <= 0 {
-				r.ConfigGeneration = 1
-			}
-			r.AppliedConfigGeneration = r.ConfigGeneration
-			r.LastVerifiedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			r.LastFailure = ""
-		}
-		return nil
-	}); uerr == nil {
-		out.Record = finalRec
-	}
-	if rep.State == ServiceStateServing {
-		return out, apperr.ExitOK, nil
-	}
-	return out, apperr.ExitInternal, fmt.Errorf("service %q did not return to serving state after restart (state=%s health=%s)", rec.Name, rep.State, rep.Health)
+	return executeCoordinatedRestart(store, rec, k, keyID, relayURL, ops)
 }
 
 func cmdServiceRestart(argv []string, ops serviceOps) int {
@@ -1771,7 +1091,11 @@ func cmdServiceRestart(argv []string, ops serviceOps) int {
 		fmt.Fprintln(os.Stderr, err)
 		return code
 	}
-	fmt.Printf("✓ restarted service %s state=%s health=%s", argv[0], out.Status.State, out.Status.Health)
+	if out.PendingVerification {
+		fmt.Printf("✓ restarted service %s state=%s health=%s config=pending-verification", argv[0], out.Status.State, out.Status.Health)
+	} else {
+		fmt.Printf("✓ restarted service %s state=%s health=%s", argv[0], out.Status.State, out.Status.Health)
+	}
 	if out.Status.PublicURL != "" {
 		fmt.Printf(" url=%s", out.Status.PublicURL)
 	}
@@ -1928,6 +1252,7 @@ func cmdServiceList(argv []string, ops serviceOps) int {
 		fmt.Fprintln(os.Stderr, err)
 		return apperr.ExitInternal
 	}
+	reportRemovalTombstoneRecovery(config.ActiveProfile(), store)
 	recs, err := store.List()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -2048,347 +1373,4 @@ func localTargetFromURL(raw string) (string, bool, error) {
 		return "[::1]:" + p, true, nil
 	}
 	return "127.0.0.1:" + p, false, nil
-}
-
-func cmdServicePending(argv []string, ops serviceOps) int {
-	if len(argv) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ocliv service pending NAME [--json]")
-		return apperr.ExitCLIValidation
-	}
-	name := argv[0]
-	jsonOut := false
-	for _, a := range argv[1:] {
-		if a == "--json" {
-			jsonOut = true
-		} else {
-			fmt.Fprintf(os.Stderr, "unknown flag %q\n", a)
-			return apperr.ExitCLIValidation
-		}
-	}
-	store, err := openServices()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return apperr.ExitInternal
-	}
-	rec, ok, err := store.Get(name)
-	if err != nil || !ok {
-		fmt.Fprintf(os.Stderr, "unknown service %q\n", name)
-		return apperr.ExitCLIValidation
-	}
-	k, keyID, err := loadKeyForProfile(rec.Profile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "not enrolled in profile %q: run `ocliv login` first\n", rec.Profile)
-		return apperr.ExitAuth
-	}
-	relayURL := rec.RelayURL
-	if relayURL == "" {
-		relayURL = agentRelayURLForProfile(rec.Profile)
-	}
-	foundID, _, found, rerr := resolveRelayPublication(relayURL, k, keyID, rec, ops)
-	if rerr != nil {
-		fmt.Fprintf(os.Stderr, "service pending: %v\n", rerr)
-		return apperr.ExitCLIValidation
-	}
-	if !found {
-		fmt.Fprintf(os.Stderr, "service pending: no publication found for %q\n", name)
-		return apperr.ExitInternal
-	}
-	pubID := foundID
-	st, body, callErr := ops.mgmtCall(relayURL, k, keyID, http.MethodGet, "/v1/agent/mcp-routes/"+pubID+"/authz/pending")
-	if callErr != nil {
-		fmt.Fprintf(os.Stderr, "service pending: %v\n", callErr)
-		return apperr.ExitRelayTLS
-	}
-	if st != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "service pending: relay returned %d: %s\n", st, strings.TrimSpace(string(body)))
-		return apperr.ExitAuth
-	}
-	if jsonOut {
-		fmt.Println(string(body))
-		return apperr.ExitOK
-	}
-	var out struct {
-		Pending []struct {
-			ClientID     string `json:"client_id"`
-			Name         string `json:"name"`
-			RedirectURIs string `json:"redirect_uris"`
-			Status       string `json:"status"`
-		} `json:"pending"`
-		PendingTransactions []struct {
-			Challenge   string `json:"challenge"`
-			ClientID    string `json:"client_id"`
-			ClientName  string `json:"client_name"`
-			RedirectURI string `json:"redirect_uri"`
-			ExpiresAt   string `json:"expires_at"`
-		} `json:"pending_transactions"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		fmt.Fprintln(os.Stderr, "invalid relay response")
-		return apperr.ExitInternal
-	}
-	if len(out.PendingTransactions) == 0 && len(out.Pending) == 0 {
-		fmt.Println("no pending authorization requests")
-		return apperr.ExitOK
-	}
-	for _, tx := range out.PendingTransactions {
-		fmt.Printf("tx %s  client=%s name=%q redirect=%s expires=%s\n", tx.Challenge, tx.ClientID, tx.ClientName, tx.RedirectURI, tx.ExpiresAt)
-	}
-	for _, p := range out.Pending {
-		fmt.Printf("client %s  name=%q status=%s redirects=%s\n", p.ClientID, p.Name, p.Status, p.RedirectURIs)
-	}
-	if len(out.PendingTransactions) > 0 {
-		fmt.Printf("Approve without pairing secrets: ocliv service approve %s\n", name)
-	}
-	return apperr.ExitOK
-}
-
-func isInteractiveStdin() bool {
-	fi, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
-}
-
-func cmdServiceApprove(argv []string, ops serviceOps) int {
-	if len(argv) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ocliv service approve NAME --challenge ID [--deny] [--json]")
-		fmt.Fprintln(os.Stderr, "       ocliv service approve NAME [--json]                       (inspect pending / interactive confirm)")
-		fmt.Fprintln(os.Stderr, "       ocliv service approve NAME --legacy-pairing --client ID   (explicit legacy pairing fallback)")
-		fmt.Fprintln(os.Stderr, "       ocliv service approve NAME --direct --client ID           (explicit direct operator grant)")
-		return apperr.ExitCLIValidation
-	}
-	name := argv[0]
-	var clientID, challengeID string
-	var direct, legacyPairing, deny, jsonOut bool
-	for i := 1; i < len(argv); i++ {
-		switch {
-		case argv[i] == "--client" || strings.HasPrefix(argv[i], "--client="):
-			v, ok := mcpFlagValue(argv, &i, "client")
-			if !ok {
-				return apperr.ExitCLIValidation
-			}
-			clientID = v
-		case argv[i] == "--challenge" || strings.HasPrefix(argv[i], "--challenge="):
-			v, ok := mcpFlagValue(argv, &i, "challenge")
-			if !ok {
-				return apperr.ExitCLIValidation
-			}
-			challengeID = v
-		case argv[i] == "--deny":
-			deny = true
-		case argv[i] == "--direct":
-			direct = true
-		case argv[i] == "--legacy-pairing":
-			legacyPairing = true
-		case argv[i] == "--json":
-			jsonOut = true
-		default:
-			fmt.Fprintf(os.Stderr, "unknown flag %q\n", argv[i])
-			return apperr.ExitCLIValidation
-		}
-	}
-	// Reject conflicting authorization flags fail-closed.
-	if challengeID != "" && (clientID != "" || direct || legacyPairing) {
-		fmt.Fprintln(os.Stderr, "service approve: --challenge cannot be combined with --client, --direct, or --legacy-pairing")
-		return apperr.ExitCLIValidation
-	}
-	if direct && legacyPairing {
-		fmt.Fprintln(os.Stderr, "service approve: --direct and --legacy-pairing are mutually exclusive")
-		return apperr.ExitCLIValidation
-	}
-	if deny && (clientID != "" || direct || legacyPairing) {
-		fmt.Fprintln(os.Stderr, "service approve: --deny applies only to transaction-bound --challenge approval")
-		return apperr.ExitCLIValidation
-	}
-	if (direct || legacyPairing) && clientID == "" {
-		fmt.Fprintln(os.Stderr, "service approve: --direct and --legacy-pairing require --client <CLIENT_ID>")
-		return apperr.ExitCLIValidation
-	}
-	if clientID != "" && !direct && !legacyPairing {
-		fmt.Fprintln(os.Stderr, "service approve: --client requires explicit --legacy-pairing or --direct; for canonical native approval use `ocliv service approve NAME --challenge ID`")
-		return apperr.ExitCLIValidation
-	}
-
-	store, err := openServices()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return apperr.ExitInternal
-	}
-	rec, ok, err := store.Get(name)
-	if err != nil || !ok {
-		fmt.Fprintf(os.Stderr, "unknown service %q\n", name)
-		return apperr.ExitCLIValidation
-	}
-	k, keyID, err := loadKeyForProfile(rec.Profile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "not enrolled in profile %q: run `ocliv login` first\n", rec.Profile)
-		return apperr.ExitAuth
-	}
-	relayURL := rec.RelayURL
-	if relayURL == "" {
-		relayURL = agentRelayURLForProfile(rec.Profile)
-	}
-	foundID, _, found, rerr := resolveRelayPublication(relayURL, k, keyID, rec, ops)
-	if rerr != nil {
-		fmt.Fprintf(os.Stderr, "service approve: %v\n", rerr)
-		return apperr.ExitCLIValidation
-	}
-	if !found {
-		fmt.Fprintf(os.Stderr, "service approve: no publication found for %q\n", name)
-		return apperr.ExitInternal
-	}
-	pubID := foundID
-
-	// Canonical native Ocliv default: transaction-bound operator approval over
-	// the Ed25519-signed management channel. Never fall back silently into
-	// legacy pairing-secret issuance and never silently auto-approve an
-	// unconfirmed transaction in non-interactive mode.
-	if challengeID == "" && !direct && !legacyPairing {
-		if deny {
-			fmt.Fprintln(os.Stderr, "service approve: --deny requires an explicit --challenge <ID>")
-			return apperr.ExitCLIValidation
-		}
-		st, body, callErr := ops.mgmtCall(relayURL, k, keyID, http.MethodGet, "/v1/agent/mcp-routes/"+pubID+"/authz/pending")
-		if callErr != nil || st != http.StatusOK {
-			fmt.Fprintf(os.Stderr, "service approve: could not list pending authorizations\n")
-			return apperr.ExitRelayTLS
-		}
-		var out struct {
-			PendingTransactions []struct {
-				Challenge   string `json:"challenge"`
-				ClientID    string `json:"client_id"`
-				ClientName  string `json:"client_name"`
-				RedirectURI string `json:"redirect_uri"`
-				Scope       string `json:"scope"`
-				ExpiresAt   string `json:"expires_at"`
-			} `json:"pending_transactions"`
-		}
-		if json.Unmarshal(body, &out) != nil {
-			fmt.Fprintln(os.Stderr, "service approve: invalid relay response")
-			return apperr.ExitInternal
-		}
-		if len(out.PendingTransactions) == 0 {
-			if jsonOut {
-				b, _ := json.MarshalIndent(map[string]any{
-					"status":      "AWAITING_AUTHORIZATION_REQUEST",
-					"service":     name,
-					"route_id":    pubID,
-					"next_action": "Start OAuth from the MCP client.",
-				}, "", "  ")
-				fmt.Println(string(b))
-			} else {
-				fmt.Printf("status: AWAITING_AUTHORIZATION_REQUEST (service=%s route=%s)\n", name, pubID)
-				fmt.Println("Next: Start OAuth from the MCP client, then run `ocliv service approve " + name + " --challenge <ID>`.")
-			}
-			return apperr.ExitOK
-		}
-		if len(out.PendingTransactions) == 1 && isInteractiveStdin() && !jsonOut {
-			tx := out.PendingTransactions[0]
-			fmt.Printf("Pending authorization transaction:\n")
-			fmt.Printf("  Challenge:    %s\n", tx.Challenge)
-			fmt.Printf("  Client:       %s (%s)\n", tx.ClientName, tx.ClientID)
-			fmt.Printf("  Route:        %s (%s)\n", name, pubID)
-			fmt.Printf("  Redirect URI: %s\n", tx.RedirectURI)
-			fmt.Printf("  Scopes:       %s\n", tx.Scope)
-			fmt.Printf("  Expires:      %s\n", tx.ExpiresAt)
-			fmt.Printf("Approve this exact transaction? [y/N]: ")
-			ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-			ans = strings.ToLower(strings.TrimSpace(ans))
-			if ans != "y" && ans != "yes" {
-				fmt.Println("cancelled (transaction left pending)")
-				return apperr.ExitOK
-			}
-			challengeID = tx.Challenge
-		} else {
-			if jsonOut {
-				b, _ := json.MarshalIndent(map[string]any{
-					"status":               "CHALLENGE_REQUIRED",
-					"service":              name,
-					"route_id":             pubID,
-					"pending_transactions": out.PendingTransactions,
-					"next_action":          "Re-run with explicit --challenge <ID> matching the browser authorization screen.",
-				}, "", "  ")
-				fmt.Println(string(b))
-			} else {
-				fmt.Fprintf(os.Stderr, "service approve: explicit --challenge <ID> required (%d pending transaction(s)):\n", len(out.PendingTransactions))
-				for _, tx := range out.PendingTransactions {
-					fmt.Fprintf(os.Stderr, "  %s  client=%s name=%q redirect=%s scope=%q\n", tx.Challenge, tx.ClientID, tx.ClientName, tx.RedirectURI, tx.Scope)
-				}
-				fmt.Fprintf(os.Stderr, "Run: ocliv service approve %s --challenge <ID>\n", name)
-			}
-			return apperr.ExitCLIValidation
-		}
-	}
-
-	if challengeID != "" {
-		action := "approve"
-		if deny {
-			action = "deny"
-		}
-		path := "/v1/agent/mcp-routes/" + pubID + "/authz/consents/" + challengeID + "/" + action
-		st, body, callErr := ops.mgmtCall(relayURL, k, keyID, http.MethodPost, path)
-		if callErr != nil {
-			fmt.Fprintf(os.Stderr, "service approve: %v\n", callErr)
-			return apperr.ExitRelayTLS
-		}
-		if st != http.StatusOK {
-			fmt.Fprintf(os.Stderr, "service approve: relay returned %d: %s\n", st, strings.TrimSpace(string(body)))
-			return apperr.ExitAuth
-		}
-		if jsonOut {
-			fmt.Println(string(body))
-			return apperr.ExitOK
-		}
-		var res struct {
-			Challenge string `json:"challenge"`
-			ClientID  string `json:"client_id"`
-			Decision  string `json:"decision"`
-		}
-		if err := json.Unmarshal(body, &res); err != nil {
-			fmt.Fprintln(os.Stderr, "invalid relay consent decision response")
-			return apperr.ExitInternal
-		}
-		if deny {
-			fmt.Printf("✓ denied authorization transaction %s for %s (client=%s)\n", res.Challenge, name, res.ClientID)
-		} else {
-			fmt.Printf("✓ approved authorization transaction %s for %s (client=%s; browser will complete automatically)\n", res.Challenge, name, res.ClientID)
-		}
-		return apperr.ExitOK
-	}
-
-	// Explicit legacy pairing or direct operator grant paths (only when explicitly requested).
-	path := "/v1/agent/mcp-routes/" + pubID + "/authz/approve/" + clientID
-	if direct {
-		path = "/v1/agent/mcp-routes/" + pubID + "/authz/approve-direct/" + clientID
-	}
-	st, body, callErr := ops.mgmtCall(relayURL, k, keyID, http.MethodPost, path)
-	if callErr != nil {
-		fmt.Fprintf(os.Stderr, "service approve: %v\n", callErr)
-		return apperr.ExitRelayTLS
-	}
-	if st != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "service approve: relay returned %d: %s\n", st, strings.TrimSpace(string(body)))
-		return apperr.ExitAuth
-	}
-	if jsonOut {
-		fmt.Println(string(body))
-		return apperr.ExitOK
-	}
-	var res struct {
-		ClientID      string `json:"client_id"`
-		PairingSecret string `json:"pairing_secret"`
-		Direct        bool   `json:"direct"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil || (!direct && res.PairingSecret == "") {
-		fmt.Fprintln(os.Stderr, "invalid relay approve response")
-		return apperr.ExitInternal
-	}
-	if direct || res.Direct {
-		fmt.Printf("✓ approved client %s for %s (route=%s, direct; pairing bypassed)\n", res.ClientID, name, pubID)
-		return apperr.ExitOK
-	}
-	fmt.Printf("✓ approved client %s for %s (route=%s, legacy pairing)\n", res.ClientID, name, pubID)
-	fmt.Printf("Pairing secret (single-use; enter in consent form):\n%s\n", res.PairingSecret)
-	return apperr.ExitOK
 }

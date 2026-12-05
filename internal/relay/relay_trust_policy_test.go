@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -352,7 +353,7 @@ func TestRelayObservationsEndpointSeparatesSyntheticFromExternalHost(t *testing.
 	rt := &routeTarget{TenantID: "tenant-obs", RouteID: routeID}
 	// Synthetic probe events/subscribe must be tagged synthetic and NOT advance real host stage.
 	srv.recordManagedMCPObservation(rt, "cli_cgpt_obs", "events/subscribe", "2026-07-28", true, http.StatusOK, "application/json", []byte(`{"jsonrpc":"2.0","id":1,"result":{"subscriptionId":"sub_synth"}}`))
-	// Real client events/list advances real stage to EVENTS_DISCOVERY_OBSERVED.
+	// Real client events/list is retained as history for this unbound publication.
 	srv.recordManagedMCPObservation(rt, "cli_cgpt_obs", "events/list", "2026-07-28", false, http.StatusOK, "application/json", []byte(`{"jsonrpc":"2.0","id":2,"result":{"events":[]}}`))
 
 	rec := httptest.NewRecorder()
@@ -362,15 +363,17 @@ func TestRelayObservationsEndpointSeparatesSyntheticFromExternalHost(t *testing.
 	}
 	var resp struct {
 		Verification authz.HostVerificationSummary `json:"verification"`
+		Current      []authz.HostObservation       `json:"observations"`
+		Recent       []authz.HostObservation       `json:"recent_observations"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode observations: %v", err)
 	}
 	v := resp.Verification
-	if v.HighestStage != authz.StageEventsDiscoveryObserved {
-		t.Fatalf("HighestStage=%q, want EVENTS_DISCOVERY_OBSERVED (synthetic subscribe must not promote real stage)", v.HighestStage)
-	}
-	if v.EventsSubscriptionObserved != "UNKNOWN" || v.EventsDiscoveryObserved != "OBSERVED" || !v.PresetClientObserved {
+	if len(resp.Current) != 0 || len(resp.Recent) == 0 ||
+		!slices.Contains(v.HistoricalStagesObserved, authz.StageEventsDiscoveryObserved) ||
+		!slices.Contains(v.SyntheticStagesObserved, authz.StageEventsSubscriptionObserved) ||
+		v.EventsSubscriptionObserved != "UNKNOWN" || v.EventsDiscoveryObserved != "UNKNOWN" || v.PresetClientObserved {
 		t.Fatalf("unexpected verification summary: %+v", v)
 	}
 	if v.ExternalAcceptance != authz.StageExternalAcceptanceUnverified {

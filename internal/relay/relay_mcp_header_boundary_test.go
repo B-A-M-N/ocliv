@@ -117,13 +117,23 @@ func TestManagedOAuthHeaderInjectionAfterSanitization(t *testing.T) {
 	// serveRouted call does this after authorizeManaged succeeds).
 	go func() {
 		defer close(done)
-		s.serveProxied(rec, req, tgt, sess, false, false, "verified-client-subject")
+		s.serveProxied(rec, req, tgt, sess, false, false, &ManagedPrincipal{
+			Subject: "verified-client-subject",
+			RouteID: tgt.RouteID,
+			Scopes:  []string{"mcp:tools"},
+		})
 	}()
 
 	select {
 	case head := <-h.gotHead:
 		if got := head.Headers["X-Ocliv-Upstream-Sub"]; got != "verified-client-subject" {
 			t.Fatalf("managed identity not injected after sanitization: %q (want the verified subject)", got)
+		}
+		if head.VerifiedSubject != "verified-client-subject" || head.VerifiedRoute != tgt.RouteID {
+			t.Fatalf("typed verified principal not propagated: sub=%q route=%q", head.VerifiedSubject, head.VerifiedRoute)
+		}
+		if len(head.VerifiedScopes) != 1 || head.VerifiedScopes[0] != "ocliv:read" {
+			t.Fatalf("mcp:tools must map strictly to [ocliv:read], got %v", head.VerifiedScopes)
 		}
 		if got := head.Headers["X-Ocliv-Route"]; got == "spoofed-route" || got == "" {
 			t.Fatalf("managed route metadata not injected after sanitization: %q (want the route id)", got)

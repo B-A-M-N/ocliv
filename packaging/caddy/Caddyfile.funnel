@@ -13,7 +13,7 @@
 # Expose it (stable tailnet operator action, needs funnel allowed):
 #   tailscale funnel 18081
 # The relay must then run with --relay-host/--mcp-host set to the exact
-# public funnel hostname (e.g. pop-os-3.tail8d285a.ts.net).
+# public funnel hostname (e.g. funnel.example.com).
 {
 	auto_https off
 	admin off

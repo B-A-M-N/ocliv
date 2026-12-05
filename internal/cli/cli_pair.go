@@ -13,12 +13,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/B-A-M-N/ocliv/internal/apperr"
 	"github.com/B-A-M-N/ocliv/internal/control"
 	"github.com/B-A-M-N/ocliv/internal/identity"
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 )
 
 // cmdPair implements `ocliv pair RELAY_URL [--no-wait] [--timeout D]`.
@@ -472,43 +472,8 @@ func writePrivateFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-// readPrivateBytesStrict reads up to maxSize bytes from a private state file,
-// verifying it is a regular file (not a symlink) owned by the current user with
-// mode 0600.
+// readPrivateBytesStrict reads up to maxSize bytes from a private state file
+// via secfile single-FD O_NOFOLLOW + OwnerOnlyPolicy (SEC-002).
 func readPrivateBytesStrict(path string, maxSize int64) ([]byte, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		if err == syscall.ENOENT {
-			return nil, os.ErrNotExist
-		}
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%q is not a regular file", path)
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%q has mode %o (want 0600)", path, fi.Mode().Perm())
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		if int(st.Uid) != os.Getuid() {
-			return nil, fmt.Errorf("%q is owned by uid %d (want %d)", path, st.Uid, os.Getuid())
-		}
-	}
-	if fi.Size() > maxSize {
-		return nil, fmt.Errorf("%q is too large (%d > %d)", path, fi.Size(), maxSize)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxSize {
-		return nil, fmt.Errorf("%q exceeds %d byte limit", path, maxSize)
-	}
-	return data, nil
+	return secfile.ReadProtectedFile(path, maxSize)
 }

@@ -79,6 +79,16 @@ ocliv connect google <NAME> --type gemini --approve --secret-out ~/gemini-secret
 ```
 (For Google Connected Apps with domain verification, run `ocliv google verify-domain` first and use `--type connected-app`.)
 
+### F. Connecting an Autonomous Agent (Agent API Key — Noninteractive)
+When the client cannot run an interactive OAuth flow (a script, a headless bot), issue an agent API key instead:
+```bash
+ocliv connect agent create <NAME> --label <AGENT_LABEL>   # raw key shown exactly once
+ocliv connect agent list <NAME>
+ocliv connect agent rotate <NAME> <CREDENTIAL_ID>         # previous key dies immediately
+ocliv connect agent revoke <NAME> <CREDENTIAL_ID>         # access denied at once
+```
+Two connection types: **Private connection URL** = interactive OAuth on a single-use enrollment URL; **Agent API key** = noninteractive `Authorization: Bearer ocliv_ak_...` on the canonical MCP endpoint (`.../r/<route>/mcp`). An agent key is not a provider inference key, not a publisher enrollment key, and not an Ocliv admin credential — it authenticates one agent to one service route only.
+
 ---
 
 ## 3. Systematic Troubleshooting

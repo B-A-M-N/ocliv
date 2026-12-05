@@ -22,7 +22,7 @@ call. The receipt is tied to the exact endpoint and expires after one hour.
 See [`MCP-READINESS-CONTRACT.md`](../../../docs/qualification/MCP-READINESS-CONTRACT.md)
 for the distinction between route probing, release qualification, off-LAN
 reachability, and hosted-assistant acceptance. Builds reject the retired
-`pop-os.tail8d285a.ts.net` host, lab hosts, loopback URLs, and
+hosts listed in `OCLIV_RETIRED_RELAY_HOSTS`, lab hosts, loopback URLs, and
 placeholders. The current public endpoint has not been qualified, so
 release packaging must remain blocked until one is supplied.
 
@@ -62,12 +62,12 @@ that is a permission block, not an Ocliv defect). The examples below are
 historical lab routes, not current production endpoints; their distinct
 authorization settings were verified live on 2026-11-02:
 
-**Fixture route** (`.../r/ZyTjyKtv8cWzCILrqcaaVg/mcp`, lab OAuth test
+**Fixture route** (`.../r/fixture-route/mcp`, lab OAuth test
 server): OAuth, Default scopes `mcp:tools`, check `offline_access`,
 CIMD unavailable (no DCR-substitute metadata advertised), DCR works.
 Consent approves `mcp:tools offline_access`; invoke `ping`.
 
-**Management route** (`.../r/oadEddDa1TGACd9aW-762w/mcp`, Skybridge
+**Management route** (`.../r/management-example/mcp`, Skybridge
 + Auth0 `dev-ditre215tiha7ao7`): OAuth, Default scopes `ocliv:read`
 (not `mcp:tools` — Auth0 rejects unknown scopes for this audience),
 Base scopes `ocliv:read`, `offline_access` unchecked unless the Auth0

@@ -19,6 +19,7 @@ func TestP0ManagedBackendStartupOrdering(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	seedEnrolledProfileForTest(t, "https://relay.example")
 
@@ -69,14 +70,25 @@ func TestP0ManagedBackendStartupOrdering(t *testing.T) {
 					return "run-backend refused", errors.New("exit non-zero")
 				}
 				backendRan = true
+				// Re-emit active daemon evidence since the test backend command exited immediately.
+				if st, serr := openServicesForProfile("default"); serr == nil {
+					if rec, ok, _ := st.Get("managed-svc"); ok {
+						_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRoleBackend)
+					}
+				}
 				return "", nil
 			}
 			if cmd == "start" && strings.HasPrefix(unit, "ocliv-publisher@") {
 				publisherStarted = true
+				if st, serr := openServicesForProfile("default"); serr == nil {
+					if rec, ok, _ := st.Get("managed-svc"); ok {
+						_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRolePublisher)
+					}
+				}
 				return "", nil
 			}
 			if cmd == "show" {
-				return "loaded", nil
+				return mockSystemdShow(args, testSystemdInvocationID), nil
 			}
 			if cmd == "is-enabled" {
 				return "enabled", nil
@@ -106,6 +118,7 @@ func TestP0BackendFailureNeverProducesPublicRoute(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	seedEnrolledProfileForTest(t, "https://relay.example")
 
@@ -156,6 +169,7 @@ func TestP0ConcurrentDisableDuringStartupStopsBackendAndRefusesPublication(t *te
 	t.Setenv("HOME", home)
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	seedEnrolledProfileForTest(t, "https://relay.example")
 
@@ -213,7 +227,9 @@ func TestP0RepeatedServiceStartIsIdempotent(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 	seedEnrolledProfileForTest(t, "https://relay.example")
 
 	if code := cmdServiceAdd([]string{
@@ -233,8 +249,16 @@ func TestP0RepeatedServiceStartIsIdempotent(t *testing.T) {
 			return http.StatusOK, []byte(`{}`), nil
 		},
 		systemctl: func(args ...string) (string, error) {
+			if len(args) >= 2 && (args[0] == "start" || args[0] == "restart") && strings.HasPrefix(args[1], "ocliv-publisher@") {
+				if st, serr := openServicesForProfile("default"); serr == nil {
+					if rec, ok, _ := st.Get("idem-svc"); ok {
+						_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRolePublisher)
+					}
+				}
+				return "", nil
+			}
 			if len(args) > 0 && args[0] == "show" {
-				return "loaded", nil
+				return mockSystemdShow(args, testSystemdInvocationID), nil
 			}
 			if len(args) > 0 && args[0] == "is-enabled" {
 				return "enabled", nil
@@ -271,7 +295,9 @@ func TestP1HostRequiresVerifiedRebootPersistenceAndTransactionalRetry(t *testing
 	t.Setenv("HOME", home)
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 	t.Setenv("USER", "testuser")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	seedEnrolledProfileForTest(t, "https://relay.example")
 
@@ -314,13 +340,22 @@ func TestP1HostRequiresVerifiedRebootPersistenceAndTransactionalRetry(t *testing
 				return "", nil
 			}
 			switch args[0] {
+			case "start", "restart":
+				if len(args) >= 2 && strings.HasPrefix(args[1], "ocliv-publisher@") {
+					if st, serr := openServicesForProfile("default"); serr == nil {
+						if rec, ok, _ := st.Get("personal-tools"); ok {
+							_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRolePublisher)
+						}
+					}
+				}
+				return "", nil
 			case "enable":
 				if !unitEnabled {
 					return "enable failed", errors.New("exit 1")
 				}
 				return "", nil
 			case "show":
-				return "loaded", nil
+				return mockSystemdShow(args, testSystemdInvocationID), nil
 			case "is-enabled":
 				if unitEnabled {
 					return "enabled", nil
@@ -363,6 +398,7 @@ func TestP1PermanentIdentityDecoupledFromLocalPortAndExec(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	t.Setenv("OCLIV_PROFILE", "")
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	seedEnrolledProfileForTest(t, "https://relay.example")
 

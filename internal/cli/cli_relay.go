@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -571,6 +572,83 @@ func cmdRelayServe(argv []string) int {
 		maxSessions = n
 	}
 
+	// Restricted Unix-domain socket for trusted local TLS edge (Caddy -> relay,
+	// OCL-R15-001). When set, the relay serves public + control ingress ONLY on
+	// this restricted socket and does NOT trust arbitrary loopback TCP callers.
+	edgeSocket := strings.TrimSpace(os.Getenv("OCLIV_EDGE_SOCKET"))
+	if v, seen := explicitRelayFlag(argv, "--edge-socket"); seen {
+		edgeSocket = strings.TrimSpace(v)
+		if edgeSocket == "" {
+			fmt.Fprintln(os.Stderr, "error: --edge-socket requires a non-empty path")
+			return apperr.ExitCLIValidation
+		}
+	}
+	var edgeSocketPerm os.FileMode = 0o660
+	rawEdgeMode := strings.TrimSpace(os.Getenv("OCLIV_EDGE_SOCKET_MODE"))
+	if v, seen := explicitRelayFlag(argv, "--edge-socket-mode"); seen {
+		rawEdgeMode = strings.TrimSpace(v)
+	}
+	if rawEdgeMode != "" {
+		parsed, perr := strconv.ParseUint(rawEdgeMode, 8, 32)
+		if perr != nil || parsed == 0 || parsed > 0o777 {
+			fmt.Fprintf(os.Stderr, "error: invalid --edge-socket-mode %q (want octal mode like 0660)\n", rawEdgeMode)
+			return apperr.ExitCLIValidation
+		}
+		if os.FileMode(parsed)&0o007 != 0 {
+			fmt.Fprintf(os.Stderr, "error: refusing world-accessible --edge-socket-mode %04o\n", parsed)
+			return apperr.ExitCLIValidation
+		}
+		edgeSocketPerm = os.FileMode(parsed)
+	}
+	edgeSocketGroup := strings.TrimSpace(os.Getenv("OCLIV_EDGE_SOCKET_GROUP"))
+	if v, seen := explicitRelayFlag(argv, "--edge-socket-group"); seen {
+		edgeSocketGroup = strings.TrimSpace(v)
+	}
+	// OCL-R16-001: Resolve explicit authorized Unix-edge peer identity.
+	var edgePolicy relay.TrustedEdgePolicy
+	if edgeSocket != "" {
+		rawPeerUID := strings.TrimSpace(os.Getenv("OCLIV_EDGE_PEER_UID"))
+		if v, seen := explicitRelayFlag(argv, "--edge-peer-uid"); seen {
+			rawPeerUID = strings.TrimSpace(v)
+		}
+		rawPeerUser := strings.TrimSpace(os.Getenv("OCLIV_EDGE_PEER_USER"))
+		if v, seen := explicitRelayFlag(argv, "--edge-peer-user"); seen {
+			rawPeerUser = strings.TrimSpace(v)
+		}
+		switch {
+		case rawPeerUID != "":
+			uid, uerr := strconv.ParseUint(rawPeerUID, 10, 32)
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "error: invalid --edge-peer-uid %q\n", rawPeerUID)
+				return apperr.ExitCLIValidation
+			}
+			edgePolicy.AllowedUIDs = []uint32{uint32(uid)}
+		case rawPeerUser != "":
+			u, uerr := user.Lookup(rawPeerUser)
+			if uerr != nil {
+				fmt.Fprintf(os.Stderr, "error: lookup --edge-peer-user %q: %v\n", rawPeerUser, uerr)
+				return apperr.ExitCLIValidation
+			}
+			uid, perr := strconv.ParseUint(u.Uid, 10, 32)
+			if perr != nil {
+				fmt.Fprintf(os.Stderr, "error: invalid uid for --edge-peer-user %q\n", rawPeerUser)
+				return apperr.ExitCLIValidation
+			}
+			edgePolicy.AllowedUIDs = []uint32{uint32(uid)}
+		default:
+			// Default production peer is the caddy service user when present;
+			// otherwise authorize only the current relay euid (never wildcard).
+			if u, uerr := user.Lookup("caddy"); uerr == nil {
+				if uid, perr := strconv.ParseUint(u.Uid, 10, 32); perr == nil {
+					edgePolicy.AllowedUIDs = []uint32{uint32(uid)}
+				}
+			}
+			if len(edgePolicy.AllowedUIDs) == 0 {
+				edgePolicy.AllowedUIDs = []uint32{uint32(os.Geteuid())}
+			}
+		}
+	}
+
 	restrictFileCreation()
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		fmt.Fprintln(os.Stderr, "error: "+err.Error())
@@ -599,6 +677,7 @@ func cmdRelayServe(argv []string) int {
 		ReleaseArtifactDir:       rawArtifactDir,
 		AllowUnsignedRelease:     allowUnsignedDevRelease,
 		EdgeMode:                 edgeMode,
+		TrustedEdgeUnixOnly:      edgeSocket != "",
 		GlobalMaxHTTPStreams:     maxHTTPStreams,
 		GlobalMaxWSStreams:       maxWSStreams,
 		GlobalMaxSessions:        maxSessions,
@@ -637,7 +716,19 @@ func cmdRelayServe(argv []string) int {
 		return apperr.ExitInternal
 	}
 	fmt.Fprintf(os.Stderr, "health listener on %s\n", healthSrv.Addr)
-	fmt.Printf("ocliv relay serving behind TLS edge on %s (namespace t.%s)\n", addr, domain)
+	var mainLn net.Listener
+	if edgeSocket != "" {
+		mainLn, err = relay.ListenTrustedEdgeUnixWithGroup(edgeSocket, edgeSocketPerm, edgeSocketGroup)
+		if err != nil {
+			_ = healthSrv.Shutdown(context.Background())
+			fmt.Fprintln(os.Stderr, "error: "+err.Error())
+			return apperr.ExitInternal
+		}
+		defer mainLn.Close()
+		fmt.Printf("ocliv relay serving behind TLS edge on unix:%s (namespace t.%s)\n", edgeSocket, domain)
+	} else {
+		fmt.Printf("ocliv relay serving behind TLS edge on %s (namespace t.%s)\n", addr, domain)
+	}
 	if mcpHost != "" {
 		base := "https://" + mcpHost
 		if mcpPort != 0 && mcpPort != 443 {
@@ -662,18 +753,29 @@ func cmdRelayServe(argv []string) int {
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           srv.Handler(),
+		ConnContext:       relay.TLSVisitorConnContext,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    limits.MaxHeaderBytes, // G01: wire the header cap
+	}
+	if mainLn != nil {
+		httpSrv.Addr = ""
+		httpSrv.ConnContext = relay.NewTrustedEdgeConnContext(edgePolicy)
 	}
 	go func() {
 		<-ctx.Done()
 		_ = httpSrv.Shutdown(context.Background())
 		_ = healthSrv.Shutdown(context.Background())
 	}()
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		fmt.Fprintln(os.Stderr, "relay error: "+err.Error())
+	var serveErr error
+	if mainLn != nil {
+		serveErr = httpSrv.Serve(mainLn)
+	} else {
+		serveErr = httpSrv.ListenAndServe()
+	}
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		fmt.Fprintln(os.Stderr, "relay error: "+serveErr.Error())
 		return apperr.ExitInternal
 	}
 	return apperr.ExitCleanShutdown
@@ -757,6 +859,13 @@ func cmdRelayDoctor(argv []string) int {
 		cacert = os.Getenv("OCLIV_CACERT")
 	}
 	res := doctor.CheckRelay(doctor.RelayInput{DataDir: dataDir, Domain: domain, RelayHost: relayHost, CACertPath: cacert})
+	// OCL-RR-007: Check live effective systemd hardening for ocliv-relay.service
+	// whenever systemd has the unit loaded on this host.
+	sdRes := doctor.InspectSystemdHardening("ocliv-relay.service")
+	res.Findings = append(res.Findings, sdRes.Findings...)
+	if !sdRes.OK {
+		res.OK = false
+	}
 	fmt.Print(res.Report())
 	if res.OK {
 		return apperr.ExitOK

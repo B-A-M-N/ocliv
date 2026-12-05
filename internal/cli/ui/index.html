@@ -119,6 +119,34 @@
       </div>
 
       <div class="card">
+        <h3>Private Connections</h3>
+        <div class="muted">Generate a single-use private MCP connection URL for ChatGPT or any OAuth 2.1 MCP client. No client secrets or approval stops required.</div>
+        <div class="actions" style="margin-top:10px;align-items:center">
+          <input id="privateConnLabel" type="text" placeholder="Connection label (e.g. Personal ChatGPT)" style="flex:1;min-width:180px">
+          <button class="btn primary" id="btnCreatePrivateConn">Generate Connection URL</button>
+        </div>
+        <div id="privateConnUrlBox" class="url" style="display:none;margin-top:10px"></div>
+        <div id="privateConnectionsWrap" style="margin-top:12px"></div>
+      </div>
+
+      <div class="card">
+        <h3>Agent API Keys</h3>
+        <div class="muted">Issue a scoped, independently revocable API key for autonomous agents and headless applications. The key authenticates with a standard Authorization Bearer header against the canonical MCP endpoint. The raw key is displayed once at creation or rotation and is never stored by the Control Center.</div>
+        <div class="actions" style="margin-top:10px;align-items:center">
+          <input id="agentCredLabel" type="text" placeholder="Agent label (e.g. hermes)" style="flex:1;min-width:180px">
+          <select id="agentCredDays" title="Credential lifetime">
+            <option value="30">30 days</option>
+            <option value="90">90 days</option>
+            <option value="180">180 days</option>
+            <option value="365">365 days</option>
+          </select>
+          <button class="btn primary" id="btnCreateAgentCred">Generate API Key</button>
+        </div>
+        <div id="agentCredSecretBox" class="url" style="display:none;margin-top:10px"></div>
+        <div id="agentCredsWrap" style="margin-top:12px"></div>
+      </div>
+
+      <div class="card">
         <h3>Pending Visitor Approvals</h3>
         <div class="muted">Verify the service, claimed application name, and correlation code before approving.</div>
         <div id="pendingList" style="margin-top:10px"></div>

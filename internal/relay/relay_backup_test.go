@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/B-A-M-N/ocliv/internal/authz"
 	"github.com/B-A-M-N/ocliv/internal/store"
 )
 
@@ -486,5 +488,195 @@ func TestRestoreResetAuthority(t *testing.T) {
 	var mode string
 	if err := db.SQL().QueryRow(`SELECT detail FROM audit_events WHERE category='restore+reset-authority' ORDER BY id DESC LIMIT 1`).Scan(&mode); err != nil {
 		t.Fatalf("restore not audited: %v", err)
+	}
+}
+
+// TestBackupRestoreAndResetAuthorityV25ScopeState qualifies OCL-R14-006:
+//   - Ordinary backup preserves V25 publication authority policies, policy
+//     revisions, and client grant scope ceilings.
+//   - Ordinary restore refuses rolling back a downgraded publication policy or
+//     re-expanding a downgraded client grant scope ceiling.
+//   - --reset-authority revokes grants, strips grant allowed_scopes to __none__,
+//     revokes opaque refresh tokens, and downgrades privileged management
+//     publication policies back to conservative ordinary MCP defaults.
+func TestBackupRestoreAndResetAuthorityV25ScopeState(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, relayDBName)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	st := authz.NewSQLStore(db.SQL())
+	const (
+		tenant   = "t-v25"
+		route    = "route-v25-mgmt"
+		clientID = "cli-v25-mgmt"
+	)
+	now := time.Now().UTC()
+	if _, err := st.SetPublicationPolicy(authz.PublicationAuthorityPolicy{
+		TenantID:      tenant,
+		RouteID:       route,
+		Purpose:       authz.PurposeManagement,
+		AllowedScopes: []string{"mcp:tools", "ocliv:read", "ocliv:write", "offline_access"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RegisterClient(authz.Client{
+		ID:           clientID,
+		Tenant:       tenant,
+		Route:        route,
+		ClientMode:   "confidential",
+		RedirectURIs: []string{"https://app.example.test/cb"},
+		CreatedAt:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateGrant(authz.Grant{
+		ClientID:      clientID,
+		Tenant:        tenant,
+		Route:         route,
+		Status:        authz.GrantActive,
+		AllowedScopes: []string{"mcp:tools", "ocliv:write", "offline_access"},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateOpaqueRefresh(authz.OpaqueRefresh{
+		TokenHash:         "hash-v25-write",
+		ClientID:          clientID,
+		Tenant:            tenant,
+		Route:             route,
+		Scope:             "mcp:tools ocliv:write offline_access",
+		ExpiresAt:         now.Add(time.Hour),
+		AbsoluteExpiresAt: now.Add(24 * time.Hour),
+		LastUsedAt:        now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Snapshot BEFORE privilege downgrade.
+	snapBefore := filepath.Join(dir, "before-downgrade.db")
+	if err := BackupState(db, snapBefore); err != nil {
+		t.Fatalf("BackupState: %v", err)
+	}
+
+	// Downgrade publication policy to remove ocliv:write (also prunes grant).
+	if _, err := st.SetPublicationPolicy(authz.PublicationAuthorityPolicy{
+		TenantID:      tenant,
+		RouteID:       route,
+		Purpose:       authz.PurposeMCP,
+		AllowedScopes: []string{"mcp:tools", "offline_access"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	// 1. Plain restore of pre-downgrade backup MUST refuse (would resurrect ocliv:write).
+	if err := RestoreState(dir, snapBefore, false, true); err == nil {
+		t.Fatal("RestoreState unexpectedly permitted resurrecting downgraded V25 publication policy and grant scopes")
+	}
+
+	// 2. --reset-authority restore MUST succeed and strip all privileged V25 authority.
+	if err := RestoreState(dir, snapBefore, true, true); err != nil {
+		t.Fatalf("RestoreState(--reset-authority): %v", err)
+	}
+	restored, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen restored: %v", err)
+	}
+	defer restored.Close()
+	rstStore := authz.NewSQLStore(restored.SQL())
+
+	pol, err := rstStore.GetPublicationPolicy(tenant, route)
+	if err != nil {
+		t.Fatalf("GetPublicationPolicy after reset: %v", err)
+	}
+	if pol.Purpose != authz.PurposeMCP || pol.AllowsManagementWrite() {
+		t.Fatalf("expected --reset-authority to downgrade publication policy to PurposeMCP, got %+v", pol)
+	}
+	g, err := rstStore.GetGrant(clientID, tenant, route)
+	if err != nil {
+		t.Fatalf("GetGrant after reset: %v", err)
+	}
+	if g.Status != authz.GrantRevoked || len(g.EffectiveAllowedScopes()) != 0 {
+		t.Fatalf("expected --reset-authority to revoke grant and strip scopes, got status=%s scopes=%v", g.Status, g.EffectiveAllowedScopes())
+	}
+	ref, err := rstStore.GetOpaqueRefresh("hash-v25-write", clientID, tenant, route)
+	if err != nil {
+		t.Fatalf("GetOpaqueRefresh after reset: %v", err)
+	}
+	if ref.RevokedAt == nil {
+		t.Fatal("expected --reset-authority to revoke opaque refresh tokens")
+	}
+
+	// 3. OCL-R15-010: After --reset-authority, old revoked client cannot be
+	//    re-approved, while a freshly registered client can be authorized with
+	//    conservative MCP defaults (no privileged ocliv:write).
+	if err := rstStore.ApproveGrantDirect(clientID, tenant, route); err == nil {
+		t.Fatal("expected revoked pre-reset grant to reject re-approval")
+	}
+	freshClient := "cli-v25-fresh"
+	if err := rstStore.RegisterClient(authz.Client{
+		ID:           freshClient,
+		Tenant:       tenant,
+		Route:        route,
+		ClientMode:   "public",
+		RedirectURIs: []string{"https://app.example.test/cb"},
+		CreatedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("RegisterClient fresh after reset: %v", err)
+	}
+	if err := rstStore.ApproveGrantDirect(freshClient, tenant, route); err != nil {
+		t.Fatalf("ApproveGrantDirect fresh after reset: %v", err)
+	}
+	fg, err := rstStore.GetGrant(freshClient, tenant, route)
+	if err != nil || fg.Status != authz.GrantActive {
+		t.Fatalf("expected active fresh grant after reset, got %+v err=%v", fg, err)
+	}
+	if _, err := rstStore.SetGrantAllowedScopes(freshClient, tenant, route, []string{"mcp:tools", "ocliv:write"}); err == nil {
+		t.Fatal("expected conservative post-reset publication policy to block ocliv:write on fresh client")
+	}
+}
+
+// TestAuditR15_OCL010_RestoreRefusesClientRevocationRollback verifies that a
+// backup taken before client revocation cannot be restored without
+// --reset-authority (OCL-R15-010).
+func TestAuditR15_OCL010_RestoreRefusesClientRevocationRollback(t *testing.T) {
+	dir := t.TempDir()
+	db := backupTestDB(t, dir)
+	st := authz.NewSQLStore(db.SQL())
+	now := time.Now().UTC()
+	if err := st.RegisterClient(authz.Client{
+		ID:           "cli-rev-1",
+		Tenant:       "t-rev",
+		Route:        "r-rev",
+		ClientMode:   "public",
+		RedirectURIs: []string{"https://app.example.test/cb"},
+		CreatedAt:    now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateGrant(authz.Grant{
+		ClientID:  "cli-rev-1",
+		Tenant:    "t-rev",
+		Route:     "r-rev",
+		Status:    authz.GrantActive,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapBefore := filepath.Join(t.TempDir(), "before-client-revoke.db")
+	if err := BackupState(db, snapBefore); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RevokeClientAuthority(authz.PublicationMutationAuthority{TenantID: "t-rev", RouteID: "r-rev"}, "cli-rev-1"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	if err := RestoreState(dir, snapBefore, false, true); err == nil {
+		t.Fatal("expected RestoreState to refuse rolling back client revocation without --reset-authority")
 	}
 }

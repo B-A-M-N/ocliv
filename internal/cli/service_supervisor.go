@@ -4,11 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/apperr"
 	"github.com/B-A-M-N/ocliv/internal/config"
 	"github.com/B-A-M-N/ocliv/internal/protocol"
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 	"github.com/B-A-M-N/ocliv/internal/store"
 )
 
@@ -97,47 +100,7 @@ func renderBackendUnitTemplate(exePath string) string {
 }
 
 func writeAtomic0600(path, content string) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".ocliv-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op once renamed
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	dfd, derr := os.Open(dir)
-	if derr != nil {
-		return fmt.Errorf("rename succeeded, but directory durability check failed: %w", derr)
-	}
-	syncErr := dfd.Sync()
-	closeErr := dfd.Close()
-	if syncErr != nil {
-		return fmt.Errorf("rename succeeded, but directory sync failed: %w", syncErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("rename succeeded, but directory close failed: %w", closeErr)
-	}
-	return nil
+	return secfile.WriteAtomic(path, []byte(content), 0o600)
 }
 
 func userSystemdDir() (string, error) {
@@ -346,22 +309,7 @@ func shortHash(h string) string {
 }
 
 func lockRuntimeDir(dir string) (func(), error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	lockPath := filepath.Join(dir, "runtime.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
+	return secfile.AcquireFileLock(filepath.Join(dir, "runtime.lock"), secfile.LockPolicy())
 }
 
 // runtimeManifest records full provenance and compatibility metadata for the
@@ -832,41 +780,34 @@ func provisionUserSupervisor(rec config.ServiceRecord, ops serviceOps) error {
 		sb.WriteString(clean)
 		sb.WriteByte('\n')
 	}
-	_, existedBefore := os.Stat(envPath)
-	if err := writeAtomic0600(envPath, sb.String()); err != nil {
-		return fmt.Errorf("writing service env file: %w", err)
-	}
-
 	unitDir, err := userSystemdDir()
 	if err != nil {
-		if os.IsNotExist(existedBefore) {
-			_ = os.Remove(envPath)
-		}
 		return err
 	}
-	pubUnit := filepath.Join(unitDir, "ocliv-publisher@.service")
-	if err := writeAtomic0600(pubUnit, renderPublisherUnitTemplate(exe)); err != nil {
-		if os.IsNotExist(existedBefore) {
-			_ = os.Remove(envPath)
+	return secfile.WithFileLock(filepath.Join(unitDir, ".ocliv-supervisor.lock"), func() error {
+		var files managedFileTransaction
+		if err := files.add(envPath, sb.String(), false); err != nil {
+			return err
 		}
-		return fmt.Errorf("writing publisher unit template: %w", err)
-	}
-	if rec.BackendMode == config.BackendManaged {
-		beUnit := filepath.Join(unitDir, "ocliv-backend@.service")
-		if err := writeAtomic0600(beUnit, renderBackendUnitTemplate(exe)); err != nil {
-			if os.IsNotExist(existedBefore) {
-				_ = os.Remove(envPath)
+		if err := files.add(filepath.Join(unitDir, "ocliv-publisher@.service"), renderPublisherUnitTemplate(exe), true); err != nil {
+			return err
+		}
+		if rec.BackendMode == config.BackendManaged {
+			if err := files.add(filepath.Join(unitDir, "ocliv-backend@.service"), renderBackendUnitTemplate(exe), true); err != nil {
+				return err
 			}
-			return fmt.Errorf("writing backend unit template: %w", err)
 		}
-	}
-	if out, err := ops.systemctl("daemon-reload"); err != nil {
-		if os.IsNotExist(existedBefore) {
-			_ = os.Remove(envPath)
+		if err := files.apply(); err != nil {
+			return errors.Join(err, files.rollback())
 		}
-		return fmt.Errorf("systemctl --user daemon-reload failed: %v (%s)", err, out)
-	}
-	return nil
+		if out, err := ops.systemctl("daemon-reload"); err != nil {
+			restoreErr := files.rollback()
+			_, reloadErr := ops.systemctl("daemon-reload")
+			return errors.Join(fmt.Errorf("systemctl --user daemon-reload failed: %w (%s)", err, out),
+				restoreErr, reloadErr)
+		}
+		return nil
+	})
 }
 
 // PersistenceVerification records whether systemd persistence prerequisites
@@ -999,13 +940,64 @@ func verifyRebootPersistence(rec config.ServiceRecord, ops serviceOps) Persisten
 // UnitInspection holds structured systemd user unit state without leaking
 // raw D-Bus/systemctl error strings as process states.
 type UnitInspection struct {
-	ManagerReachable bool   `json:"manager_reachable"`
-	LoadState        string `json:"load_state,omitempty"`
-	ActiveState      string `json:"active_state"`
-	Enabled          bool   `json:"enabled,omitempty"`
-	EnabledKnown     bool   `json:"enabled_known"`
-	EnabledState     string `json:"enabled_state,omitempty"`
-	Error            string `json:"error,omitempty"`
+	ManagerReachable    bool   `json:"manager_reachable"`
+	LoadState           string `json:"load_state,omitempty"`
+	ActiveState         string `json:"active_state"`
+	Enabled             bool   `json:"enabled,omitempty"`
+	EnabledKnown        bool   `json:"enabled_known"`
+	EnabledState        string `json:"enabled_state,omitempty"`
+	MainPID             int    `json:"main_pid,omitempty"`
+	InvocationID        string `json:"invocation_id,omitempty"`
+	ActiveJob           string `json:"active_job,omitempty"`
+	IdentityReported    bool   `json:"identity_reported,omitempty"`
+	IdentityQueryFailed bool   `json:"identity_query_failed,omitempty"`
+	Error               string `json:"error,omitempty"`
+}
+
+// validInvocationID reports whether id is a canonical non-zero 32-hex systemd
+// InvocationID (OCL-R10-005).
+func validInvocationID(id string) bool {
+	s := strings.TrimSpace(id)
+	if len(s) != 32 {
+		return false
+	}
+	allZero := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+		if c != '0' {
+			allZero = false
+		}
+	}
+	return !allZero
+}
+
+// HasVerifiedIdentity enforces complete managed-unit identity proof: reachable
+// manager, no identity query error, active unit state, positive MainPID, and
+// canonical 32-hex nonzero InvocationID (OCL-R10-005).
+func (u UnitInspection) HasVerifiedIdentity() bool {
+	return u.ManagerReachable &&
+		!u.IdentityQueryFailed &&
+		u.ActiveState == "active" &&
+		u.MainPID > 0 &&
+		validInvocationID(u.InvocationID)
+}
+
+// HasPendingTransition reports whether systemd currently shows an in-flight
+// lifecycle transition or queued job on the unit (OCL-R10-003).
+func (u UnitInspection) HasPendingTransition() bool {
+	if u.ActiveJob != "" {
+		return true
+	}
+	switch u.ActiveState {
+	case "activating", "reloading", "deactivating":
+		return true
+	default:
+		return false
+	}
 }
 
 func inspectUnit(unit string, ops serviceOps) UnitInspection {
@@ -1049,7 +1041,37 @@ func inspectUnit(unit string, ops serviceOps) UnitInspection {
 	}
 	switch act {
 	case "active", "activating", "deactivating", "reloading", "inactive", "failed", "not-found":
-		return UnitInspection{ManagerReachable: true, LoadState: ls, ActiveState: act, Enabled: enabled, EnabledKnown: enabledKnown, EnabledState: enabledState}
+		ui := UnitInspection{ManagerReachable: true, LoadState: ls, ActiveState: act, Enabled: enabled, EnabledKnown: enabledKnown, EnabledState: enabledState}
+		if act == "active" || act == "activating" || act == "deactivating" || act == "reloading" {
+			propOut, perr := ops.systemctl("show", "-p", "MainPID", "-p", "InvocationID", "-p", "Job", unit)
+			if perr != nil {
+				ui.IdentityQueryFailed = true
+			} else {
+				for _, line := range strings.Split(propOut, "\n") {
+					k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+					if !ok {
+						continue
+					}
+					switch k {
+					case "MainPID":
+						ui.IdentityReported = true
+						if pid, convErr := strconv.Atoi(strings.TrimSpace(v)); convErr == nil && pid > 0 {
+							ui.MainPID = pid
+						}
+					case "InvocationID":
+						ui.IdentityReported = true
+						if inv := strings.TrimSpace(v); inv != "" && inv != "[not set]" {
+							ui.InvocationID = inv
+						}
+					case "Job":
+						if job := strings.TrimSpace(v); job != "" && job != "0" && job != "[not set]" {
+							ui.ActiveJob = job
+						}
+					}
+				}
+			}
+		}
+		return ui
 	}
 	errMsg := "unknown active state"
 	if aerr != nil {

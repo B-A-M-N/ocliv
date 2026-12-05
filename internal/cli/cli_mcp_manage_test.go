@@ -14,7 +14,7 @@ import (
 )
 
 func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *testing.T) {
-	seedEnrolledProfileForTest(t, "https://bamnlabs.duckdns.org")
+	seedEnrolledProfileForTest(t, "https://relay.example.com")
 	k, keyID, err := loadKeyForProfile(config.ActiveProfile())
 	if err != nil {
 		t.Fatalf("loadKeyForProfile: %v", err)
@@ -29,18 +29,18 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 		LocalURL:      "http://127.0.0.1:8765/mcp",
 		Auth:          "ocliv-managed",
 		Profile:       config.ActiveProfile(),
-		RelayURL:      "https://bamnlabs.duckdns.org",
+		RelayURL:      "https://relay.example.com",
 		DesiredState:  config.DesiredEnabled,
-		PublicationID: "jr8x2Txyoa1jPs22CROuBQ",
-		PublicURL:     "https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp",
+		PublicationID: "fixture-publication-1",
+		PublicURL:     "https://relay.example.com/r/fixture-publication-1/mcp",
 		SystemdUnit:   "ocliv-publisher@agentgateway.service",
 		Identity: &config.HostedServiceIdentity{
 			SchemaVersion: config.CurrentIdentitySchemaVersion,
 			ServiceID:     "svc_agw_immutable",
 			Name:          "agentgateway",
 			OwnerKeyID:    keyID,
-			RelayID:       relayAuthority("https://bamnlabs.duckdns.org"),
-			PublicationID: "jr8x2Txyoa1jPs22CROuBQ",
+			RelayID:       relayAuthority("https://relay.example.com"),
+			PublicationID: "fixture-publication-1",
 		},
 	}); err != nil {
 		t.Fatalf("put agentgateway: %v", err)
@@ -52,7 +52,7 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 		LocalURL:     "http://127.0.0.1:9999/mcp",
 		Auth:         "ocliv-managed",
 		Profile:      config.ActiveProfile(),
-		RelayURL:     "https://bamnlabs.duckdns.org",
+		RelayURL:     "https://relay.example.com",
 		DesiredState: config.DesiredDisabled,
 	}); err != nil {
 		t.Fatalf("put restricted-db: %v", err)
@@ -89,10 +89,10 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 	invBody, _ := json.Marshal(map[string]any{
 		"publications": []relayPublication{
 			{
-				RouteID:          "jr8x2Txyoa1jPs22CROuBQ",
+				RouteID:          "fixture-publication-1",
 				Name:             "agentgateway",
 				Profile:          "managed-oauth",
-				URL:              strPtr("https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp"),
+				URL:              strPtr("https://relay.example.com/r/fixture-publication-1/mcp"),
 				LeaseID:          strPtr("lease-1"),
 				PublicationState: "VERIFIED",
 				DesiredEnabled:   true,
@@ -104,7 +104,7 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 			},
 		},
 	})
-	clientsBody := `{"publication_id":"jr8x2Txyoa1jPs22CROuBQ","clients":[{"client_id":"cli_1","client_name":"ChatGPT","auth_method":"native","status":"approved","publication_id":"jr8x2Txyoa1jPs22CROuBQ","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"authorized_at":"2026-11-25T10:00:00Z","updated_at":"2026-11-25T10:00:00Z"}]}`
+	clientsBody := `{"publication_id":"fixture-publication-1","clients":[{"client_id":"cli_1","client_name":"ChatGPT","auth_method":"native","status":"approved","publication_id":"fixture-publication-1","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"authorized_at":"2026-11-25T10:00:00Z","updated_at":"2026-11-25T10:00:00Z"}]}`
 
 	relayFailWrites := false
 	ops := serviceOps{
@@ -117,7 +117,7 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 			if method == http.MethodGet && path == "/v1/agent/mcp-routes" {
 				return http.StatusOK, invBody, nil
 			}
-			if method == http.MethodGet && path == "/v1/agent/mcp-routes/jr8x2Txyoa1jPs22CROuBQ/authz/clients" {
+			if method == http.MethodGet && path == "/v1/agent/mcp-routes/fixture-publication-1/authz/clients" {
 				return http.StatusOK, []byte(clientsBody), nil
 			}
 			if relayFailWrites && (method == http.MethodPost || method == http.MethodDelete) {
@@ -128,7 +128,7 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 	}
 
 	// 1. list_services filters out restricted-db for agent-ops, and returns 0 for agent-empty.
-	listRaw, err := handleMCPManageTool("agent-ops", "list_services", nil, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	listRaw, err := handleMCPManageTool("agent-ops", "list_services", nil, "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("list_services: %v", err)
 	}
@@ -136,24 +136,24 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 	if len(svcs) != 1 || svcs[0]["name"] != "agentgateway" {
 		t.Fatalf("list_services leaked restricted service: %+v", svcs)
 	}
-	emptyRaw, _ := handleMCPManageTool("agent-empty", "list_services", nil, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	emptyRaw, _ := handleMCPManageTool("agent-empty", "list_services", nil, "https://relay.example.com", k, keyID, ops)
 	if emptyRaw.(map[string]any)["status"] != "OPERATOR_AUTHORIZATION_REQUIRED" {
 		t.Fatalf("empty grants must fail closed with OPERATOR_AUTHORIZATION_REQUIRED, got %+v", emptyRaw)
 	}
 
 	// 2. Single-call get_url returns canonical URL + reachability.
-	urlRaw, err := handleMCPManageTool("agent-ops", "get_url", map[string]any{"service": "agentgateway"}, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	urlRaw, err := handleMCPManageTool("agent-ops", "get_url", map[string]any{"service": "agentgateway"}, "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("get_url: %v", err)
 	}
-	if urlRaw.(map[string]any)["url"] != "https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp" || urlRaw.(map[string]any)["reachable"] != true {
+	if urlRaw.(map[string]any)["url"] != "https://relay.example.com/r/fixture-publication-1/mcp" || urlRaw.(map[string]any)["reachable"] != true {
 		t.Fatalf("unexpected get_url: %+v", urlRaw)
 	}
 
 	// 3. Deployment configuration conflict fails closed instead of returning fake idempotent: true.
 	confRaw, err := handleMCPManageTool("agent-ops", "deploy_service", map[string]any{
 		"name": "agentgateway", "port": 8085, "type": "mcp", "authentication": "ocliv-managed",
-	}, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	}, "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("deploy_service conflict: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 	}
 
 	// 4. Authoritative list_authorized_clients returns real relay OAuth client inventory.
-	cliRaw, err := handleMCPManageTool("agent-ops", "list_authorized_clients", map[string]any{"service": "agentgateway"}, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	cliRaw, err := handleMCPManageTool("agent-ops", "list_authorized_clients", map[string]any{"service": "agentgateway"}, "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("list_authorized_clients: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 	// 5. authorize_visitor does NOT grant manage_auth_policy; denied call creates actionable approval request!
 	polDenyRaw, err := handleMCPManageTool("agent-ops", "set_auth_policy", map[string]any{
 		"service": "agentgateway", "preset": "chatgpt",
-	}, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	}, "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("set_auth_policy deny: %v", err)
 	}
@@ -184,14 +184,14 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 
 	// 6. Failed relay disable & remove MUST return UNCONFIRMED and preserve the local record!
 	relayFailWrites = true
-	disRaw, err := handleMCPManageTool("agent-ops", "disable_service", map[string]any{"service": "agentgateway"}, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	disRaw, err := handleMCPManageTool("agent-ops", "disable_service", map[string]any{"service": "agentgateway"}, "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("disable_service: %v", err)
 	}
 	if disRaw.(map[string]any)["confirmed"] != false || disRaw.(map[string]any)["status"] != "UNCONFIRMED" {
 		t.Fatalf("failed relay disable must report UNCONFIRMED, got %+v", disRaw)
 	}
-	remRaw, err := handleMCPManageTool("agent-ops", "remove_service", map[string]any{"service": "agentgateway"}, "https://bamnlabs.duckdns.org", k, keyID, ops)
+	remRaw, err := handleMCPManageTool("agent-ops", "remove_service", map[string]any{"service": "agentgateway"}, "https://relay.example.com", k, keyID, ops)
 	if err != nil {
 		t.Fatalf("remove_service: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestOCL013ManageControlPlanePermissionsLifecycleAndHonestVerification(t *te
 	if err := os.Chmod(polPath, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handleMCPManageTool("agent-ops", "get_url", map[string]any{"service": "agentgateway"}, "https://bamnlabs.duckdns.org", k, keyID, ops); err == nil {
+	if _, err := handleMCPManageTool("agent-ops", "get_url", map[string]any{"service": "agentgateway"}, "https://relay.example.com", k, keyID, ops); err == nil {
 		t.Fatal("expected 0644 permissions file to fail closed")
 	}
 }

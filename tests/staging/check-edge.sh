@@ -1,9 +1,9 @@
 #!/bin/sh
 # check-edge.sh — TLS trust, hostname routing, unauthorized denial.
-# Usage: RELAY_IP=10.9.66.20 STAGING_CA=./ocliv-root.crt LEASE_HOST=demo.t.ocliv.test sh check-edge.sh
+# Usage: RELAY_IP=192.0.2.20 STAGING_CA=./ocliv-root.crt LEASE_HOST=demo.t.ocliv.test sh check-edge.sh
 set -eu
 RELAY_PORT="${RELAY_PORT:-443}"
-RELAY_IP="${RELAY_IP:-10.9.66.20}"
+RELAY_IP="${RELAY_IP:?set RELAY_IP to the isolated staging relay}"
 STAGING_CA="${STAGING_CA:-./ocliv-root.crt}"
 LEASE_HOST="${LEASE_HOST:-demo.t.ocliv.test}"
 FAIL=0

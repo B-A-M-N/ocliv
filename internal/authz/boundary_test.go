@@ -65,13 +65,13 @@ func TestPairingSecretSingleUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := completeConsent(t, s, clientID, "pair-1", "http://127.0.0.1:59999/cb", "s1")
-	if w.Code != http.StatusFound {
-		t.Fatalf("first consent status=%d body=%q, want 302", w.Code, w.Body.String())
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("first consent status=%d body=%q, want 303", w.Code, w.Body.String())
 	}
 	// A fresh authorization with the SAME credential: the credential was
 	// burned by the first transaction.
 	w2 := completeConsent(t, s, clientID, "pair-1", "http://127.0.0.1:59999/cb", "s2")
-	if w2.Code == http.StatusFound {
+	if w2.Code == http.StatusFound || w2.Code == http.StatusSeeOther {
 		t.Fatal("a consumed pairing credential authorized a second transaction")
 	}
 }
@@ -145,8 +145,8 @@ func TestConsentTransactionBinding(t *testing.T) {
 		return rec.Code
 	}
 	// The untampered transaction completes.
-	if code := post(func(url.Values) {}); code != http.StatusFound {
-		t.Fatalf("clean consent status=%d, want 302", code)
+	if code := post(func(url.Values) {}); code != http.StatusSeeOther {
+		t.Fatalf("clean consent status=%d, want 303", code)
 	}
 	// Each tampered field is refused.
 	cases := map[string]func(url.Values){
@@ -181,7 +181,7 @@ func TestRedirectCompositionPreservesQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := completeConsent(t, s, clientID, "pair-q", redirect, "st")
-	if w.Code != http.StatusFound {
+	if w.Code != http.StatusSeeOther {
 		t.Fatalf("consent status=%d", w.Code)
 	}
 	loc := w.Header().Get("Location")

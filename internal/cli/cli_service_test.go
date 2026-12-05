@@ -223,7 +223,7 @@ func TestProvisionUserSupervisorWritesRestrictedUnitAndEnv(t *testing.T) {
 		BackendMode: config.BackendAttached,
 		LocalURL:    "http://127.0.0.1:8765/mcp",
 		Auth:        "ocliv-managed",
-		RelayURL:    "https://bamnlabs.dynv6.net",
+		RelayURL:    "https://fixture-ocliv.dynv6.net",
 		Profile:     "default",
 	}
 	reloaded := false
@@ -254,7 +254,7 @@ func TestProvisionUserSupervisorWritesRestrictedUnitAndEnv(t *testing.T) {
 		t.Fatalf("env file permissions too permissive: %v", fi.Mode().Perm())
 	}
 	raw, _ := os.ReadFile(envPath)
-	if !strings.Contains(string(raw), "OCLIV_RELAY_URL=https://bamnlabs.dynv6.net") {
+	if !strings.Contains(string(raw), "OCLIV_RELAY_URL=https://fixture-ocliv.dynv6.net") {
 		t.Fatalf("unexpected env file content: %s", raw)
 	}
 	unitPath := filepath.Join(home, ".config", "systemd", "user", "ocliv-publisher@.service")

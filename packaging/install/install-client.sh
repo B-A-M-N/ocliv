@@ -1,8 +1,9 @@
 #!/bin/sh
 # install-client.sh — publisher bootstrap installer for Ocliv
-# Usage: sh install-client.sh RELAY_URL
+# Usage: sh install-client.sh [--relay RELAY_URL] [--yes] [--dir PATH] [RELAY_URL]
 #
-# RELAY_URL may also be supplied via the OCLIV_RELAY_URL environment variable.
+# Supports both `--relay URL [--yes]` (canonical CLI/SSH contract) and
+# positional `RELAY_URL` (backward-compatible) or OCLIV_RELAY_URL env var.
 #
 # Requirements: curl or wget, sha256sum, openssl (3.x for Ed25519), uname —
 # no Go, Git, Caddy, Docker, or source tree required. Installs to
@@ -10,10 +11,43 @@
 
 set -eu
 
-RELAY_URL="${1:-${OCLIV_RELAY_URL:-}}"
+RELAY_URL="${OCLIV_RELAY_URL:-}"
+ASSUME_YES=0
+CLI_INSTALL_DIR=""
 
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 info() { printf 'info: %s\n' "$*"; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --relay)
+            [ $# -ge 2 ] || die "--relay requires a value"
+            RELAY_URL="$2"; shift 2 ;;
+        --relay=*)
+            RELAY_URL="${1#*=}"; shift ;;
+        --dir)
+            [ $# -ge 2 ] || die "--dir requires a value"
+            CLI_INSTALL_DIR="$2"; shift 2 ;;
+        --dir=*)
+            CLI_INSTALL_DIR="${1#*=}"; shift ;;
+        --yes|-y)
+            ASSUME_YES=1; shift ;;
+        -h|--help)
+            printf 'usage: %s [--relay RELAY_URL] [--yes] [--dir PATH] [RELAY_URL]\n' "$0"
+            exit 0 ;;
+        --*)
+            die "unknown option: $1" ;;
+        *)
+            if [ -z "$RELAY_URL" ]; then
+                RELAY_URL="$1"
+            else
+                die "unexpected positional argument: $1"
+            fi
+            shift ;;
+    esac
+done
+[ -n "$CLI_INSTALL_DIR" ] && OCLIV_INSTALL_DIR="$CLI_INSTALL_DIR"
+export ASSUME_YES
 
 # BEGIN GENERATED TRUST ROOT (from internal/installer/release-trust.json)
 TRUSTED_RELEASE_KEYS='release-2026-v1|active|219093940b4311b518f3d5c0a2b4f851a7ccbf510bec5d8963f41e5dbb3a714b'
@@ -22,18 +56,84 @@ TRUSTED_RELEASE_KEYS='release-2026-v1|active|219093940b4311b518f3d5c0a2b4f851a7c
 # OCLIV_ENV=development AND RELAY_URL is loopback).
 TEST_SIGNING_PUBLIC_KEY_PEM="${OCLIV_TEST_SIGNING_PUBLIC_KEY_PEM:-${OCLIV_SIGNING_PUBLIC_KEY_PEM:-}}"
 
-# Validate RELAY_URL: require HTTPS for non-loopback hosts; HTTP permitted only
-# for explicit loopback development (127.*, localhost, [::1]).
-[ -n "$RELAY_URL" ] || die "usage: $0 RELAY_URL  (or set OCLIV_RELAY_URL)"
+# Strict URL authority validation (OCL-SEC-013):
+# - Reject control characters, whitespace, userinfo (@), query (?), fragment (#), or paths.
+# - Require https:// for non-loopback authorities.
+# - Permit http:// ONLY for literal loopback authorities (127.0.0.1, [::1], localhost) with optional numeric port.
+[ -n "$RELAY_URL" ] || die "usage: $0 [--relay RELAY_URL] [--yes]  (or set OCLIV_RELAY_URL)"
 RELAY_URL="${RELAY_URL%/}"
-case "$RELAY_URL" in
-    https://*) ;;
-    http://127.*|http://localhost|http://localhost:*|http://\[::1\]|http://\[::1\]:*) ;;
-    *) die "RELAY_URL must use https:// (http:// is only permitted for loopback development): $RELAY_URL" ;;
-esac
-case "$RELAY_URL" in
-    *@*|*\#*) die "RELAY_URL must not contain userinfo or fragments" ;;
-esac
+
+_validate_relay_url() {
+    _u="$1"
+    # Reject ASCII control characters, whitespace, userinfo, query, or fragment.
+    if printf '%s' "$_u" | LC_ALL=C grep -q '[[:cntrl:][:space:]@?#\\]'; then
+        die "RELAY_URL contains invalid characters, userinfo, query, or fragment"
+    fi
+    case "$_u" in
+        https://*)
+            _scheme="https"
+            _auth="${_u#https://}"
+            ;;
+        http://*)
+            _scheme="http"
+            _auth="${_u#http://}"
+            ;;
+        *)
+            die "RELAY_URL must use https:// (http:// is only permitted for loopback development): $_u"
+            ;;
+    esac
+    # Reject any path component on the relay origin.
+    case "$_auth" in
+        */*|"") die "RELAY_URL must be a bare origin without path: $_u" ;;
+    esac
+    # Extract host and optional port.
+    case "$_auth" in
+        \[*\]*)
+            _host="${_auth%%\]*}]"
+            _rest="${_auth#"$_host"}"
+            ;;
+        *:*)
+            _host="${_auth%:*}"
+            _rest=":${_auth##*:}"
+            ;;
+        *)
+            _host="$_auth"
+            _rest=""
+            ;;
+    esac
+    if [ -n "$_rest" ]; then
+        _port="${_rest#:}"
+        case "$_port" in
+            ""|*[!0-9]*) die "RELAY_URL has invalid port: $_u" ;;
+        esac
+        if [ "$_port" -lt 1 ] || [ "$_port" -gt 65535 ]; then
+            die "RELAY_URL port out of range: $_u"
+        fi
+    fi
+    if [ "$_scheme" = "http" ]; then
+        case "$_host" in
+            127.0.0.1|localhost|\[::1\]) ;;
+            *) die "RELAY_URL with http:// requires a literal loopback authority (127.0.0.1, [::1], or localhost): $_u" ;;
+        esac
+    else
+        # Validate HTTPS host syntax (hostname, IPv4, or bracketed IPv6 literal, OCL-RR-014).
+        case "$_host" in
+            \[*\])
+                _v6="${_host#\[}"
+                _v6="${_v6%\]}"
+                if [ -z "$_v6" ] || ! printf '%s' "$_v6" | LC_ALL=C grep -Eq '^[0-9A-Fa-f:]+$'; then
+                    die "RELAY_URL has invalid IPv6 host: $_u"
+                fi
+                ;;
+            *)
+                if ! printf '%s' "$_host" | LC_ALL=C grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'; then
+                    die "RELAY_URL has invalid hostname: $_u"
+                fi
+                ;;
+        esac
+    fi
+}
+_validate_relay_url "$RELAY_URL"
 
 # Detect OS and architecture.
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
@@ -69,8 +169,13 @@ ARTIFACT_URL="${RELAY_URL}/.well-known/ocliv-artifacts/${ARTIFACT}"
 # ---------------------------------------------------------------------------
 _fetch_to_file() {
     # $1 = URL, $2 = destination path
+    # Strictly refuse HTTP redirects and require an HTTP 2xx response (OCL-SEC-013).
     if command -v curl >/dev/null 2>&1; then
-        curl -fsS --retry 3 --retry-delay 2 -o "$2" "$1"
+        _http_code="$(curl -fsS --max-redirs 0 --retry 3 --retry-delay 2 -w '%{http_code}' -o "$2" "$1")" || return 1
+        case "$_http_code" in
+            2??) return 0 ;;
+            *) rm -f "$2"; die "unexpected HTTP status $_http_code fetching $1 (redirects and non-2xx responses are refused)" ;;
+        esac
     elif command -v wget >/dev/null 2>&1; then
         wget --max-redirect=0 -qO "$2" "$1"
     else

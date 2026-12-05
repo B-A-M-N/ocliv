@@ -26,10 +26,10 @@ func TestCanonicalResolverExplicitRouteIDPrecedence(t *testing.T) {
 			AdmissionReason:  "HOST_MISMATCH",
 		},
 		{
-			RouteID:          "jr8x2Txyoa1jPs22CROuBQ",
+			RouteID:          "fixture-publication-1",
 			Name:             "agentgateway",
 			Profile:          "managed-oauth",
-			URL:              strPtr("https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp"),
+			URL:              strPtr("https://relay.example.com/r/fixture-publication-1/mcp"),
 			PublicationState: "VERIFIED",
 			DesiredEnabled:   true,
 			SessionLive:      true,
@@ -45,9 +45,9 @@ func TestCanonicalResolverExplicitRouteIDPrecedence(t *testing.T) {
 		t.Fatalf("expected EXACT_ID for ZmVsWJpoGX8yC3Jcc42M5A, got %+v", res)
 	}
 
-	res2 := resolvePublicationFromInventory("jr8x2Txyoa1jPs22CROuBQ", nil, pubs)
-	if res2.Status != ResolutionExactID || res2.Publication == nil || res2.Publication.RouteID != "jr8x2Txyoa1jPs22CROuBQ" {
-		t.Fatalf("expected EXACT_ID for jr8x2Txyoa1jPs22CROuBQ, got %+v", res2)
+	res2 := resolvePublicationFromInventory("fixture-publication-1", nil, pubs)
+	if res2.Status != ResolutionExactID || res2.Publication == nil || res2.Publication.RouteID != "fixture-publication-1" {
+		t.Fatalf("expected EXACT_ID for fixture-publication-1, got %+v", res2)
 	}
 }
 
@@ -57,7 +57,7 @@ func TestCanonicalResolverValidBindingPrecedenceAndDisabledRetention(t *testing.
 			RouteID:          "route-disabled-bound",
 			Name:             "agentgateway",
 			Profile:          "managed-oauth",
-			URL:              strPtr("https://bamnlabs.duckdns.org/r/route-disabled-bound/mcp"),
+			URL:              strPtr("https://relay.example.com/r/route-disabled-bound/mcp"),
 			PublicationState: "DISABLED",
 			DesiredEnabled:   false,
 			SessionLive:      false,
@@ -69,7 +69,7 @@ func TestCanonicalResolverValidBindingPrecedenceAndDisabledRetention(t *testing.
 			RouteID:          "route-online-other",
 			Name:             "agentgateway",
 			Profile:          "managed-oauth",
-			URL:              strPtr("https://bamnlabs.duckdns.org/r/route-online-other/mcp"),
+			URL:              strPtr("https://relay.example.com/r/route-online-other/mcp"),
 			PublicationState: "VERIFIED",
 			DesiredEnabled:   true,
 			SessionLive:      true,
@@ -113,10 +113,10 @@ func TestCanonicalResolverStaleOrMissingBindingIgnoresHistoricalHostMismatch(t *
 			AdmissionReason:  "PUBLICATION_REVOKED",
 		},
 		{
-			RouteID:          "jr8x2Txyoa1jPs22CROuBQ",
+			RouteID:          "fixture-publication-1",
 			Name:             "agentgateway",
 			Profile:          "managed-oauth",
-			URL:              strPtr("https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp"),
+			URL:              strPtr("https://relay.example.com/r/fixture-publication-1/mcp"),
 			PublicationState: "VERIFIED",
 			DesiredEnabled:   true,
 			SessionLive:      true,
@@ -131,8 +131,8 @@ func TestCanonicalResolverStaleOrMissingBindingIgnoresHistoricalHostMismatch(t *
 		Name: "agentgateway",
 		Auth: "ocliv-managed",
 	}, pubs)
-	if resMissing.Status != ResolutionRecoveredUnique || resMissing.Publication == nil || resMissing.Publication.RouteID != "jr8x2Txyoa1jPs22CROuBQ" {
-		t.Fatalf("expected unique recovery to jr8x2Txyoa1jPs22CROuBQ, got %+v", resMissing)
+	if resMissing.Status != ResolutionRecoveredUnique || resMissing.Publication == nil || resMissing.Publication.RouteID != "fixture-publication-1" {
+		t.Fatalf("expected unique recovery to fixture-publication-1, got %+v", resMissing)
 	}
 
 	// Case B: Stale local binding pointing to HOST_MISMATCH historical route.
@@ -141,8 +141,8 @@ func TestCanonicalResolverStaleOrMissingBindingIgnoresHistoricalHostMismatch(t *
 		Auth:          "ocliv-managed",
 		PublicationID: "ZmVsWJpoGX8yC3Jcc42M5A",
 	}, pubs)
-	if resStale.Status != ResolutionRecoveredUnique || resStale.Publication == nil || resStale.Publication.RouteID != "jr8x2Txyoa1jPs22CROuBQ" {
-		t.Fatalf("expected stale HOST_MISMATCH binding to uniquely recover to jr8x2Txyoa1jPs22CROuBQ, got %+v", resStale)
+	if resStale.Status != ResolutionRecoveredUnique || resStale.Publication == nil || resStale.Publication.RouteID != "fixture-publication-1" {
+		t.Fatalf("expected stale HOST_MISMATCH binding to uniquely recover to fixture-publication-1, got %+v", resStale)
 	}
 	if resStale.PreviousBindingID != "ZmVsWJpoGX8yC3Jcc42M5A" {
 		t.Fatalf("expected PreviousBindingID=ZmVsWJpoGX8yC3Jcc42M5A, got %q", resStale.PreviousBindingID)
@@ -155,7 +155,7 @@ func TestCanonicalResolverFailsClosedOnGenuineAmbiguity(t *testing.T) {
 			RouteID:          "route-valid-disabled",
 			Name:             "agentgateway",
 			Profile:          "managed-oauth",
-			URL:              strPtr("https://bamnlabs.duckdns.org/r/route-valid-disabled/mcp"),
+			URL:              strPtr("https://relay.example.com/r/route-valid-disabled/mcp"),
 			PublicationState: "DISABLED",
 			DesiredEnabled:   false,
 			SessionLive:      false,
@@ -167,7 +167,7 @@ func TestCanonicalResolverFailsClosedOnGenuineAmbiguity(t *testing.T) {
 			RouteID:          "route-valid-online",
 			Name:             "agentgateway",
 			Profile:          "managed-oauth",
-			URL:              strPtr("https://bamnlabs.duckdns.org/r/route-valid-online/mcp"),
+			URL:              strPtr("https://relay.example.com/r/route-valid-online/mcp"),
 			PublicationState: "VERIFIED",
 			DesiredEnabled:   true,
 			SessionLive:      true,
@@ -191,7 +191,7 @@ func TestCanonicalResolverFailsClosedOnGenuineAmbiguity(t *testing.T) {
 }
 
 func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testing.T) {
-	seedEnrolledProfileForTest(t, "https://bamnlabs.duckdns.org")
+	seedEnrolledProfileForTest(t, "https://relay.example.com")
 	k, keyID, kerr := loadKeyForProfile(config.ActiveProfile())
 	if kerr != nil {
 		t.Fatalf("loadKeyForProfile: %v", kerr)
@@ -206,7 +206,7 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 		LocalURL:      "http://127.0.0.1:3000/mcp",
 		Auth:          "ocliv-managed",
 		Profile:       config.ActiveProfile(),
-		RelayURL:      "https://bamnlabs.duckdns.org",
+		RelayURL:      "https://relay.example.com",
 		DesiredState:  config.DesiredEnabled,
 		SystemdUnit:   "ocliv-publisher@agentgateway.service",
 		BackendUnit:   "ocliv-backend@agentgateway.service",
@@ -217,7 +217,7 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 			ServiceID:     "svc_agentgateway_orig",
 			Name:          "agentgateway",
 			OwnerKeyID:    keyID,
-			RelayID:       relayAuthority("https://bamnlabs.duckdns.org"),
+			RelayID:       relayAuthority("https://relay.example.com"),
 		},
 		Reconcile: &config.ReconcileStatus{
 			Attempt:       1494,
@@ -228,12 +228,12 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 	}
 	// Seed redundant route-ID-named stub record holding live Google provider binding.
 	if err := store.Put(config.ServiceRecord{
-		Name:          "jr8x2Txyoa1jPs22CROuBQ",
+		Name:          "fixture-publication-1",
 		Type:          "mcp",
 		Auth:          "ocliv-managed",
 		Profile:       config.ActiveProfile(),
-		PublicationID: "jr8x2Txyoa1jPs22CROuBQ",
-		PublicURL:     "https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp",
+		PublicationID: "fixture-publication-1",
+		PublicURL:     "https://relay.example.com/r/fixture-publication-1/mcp",
 		DesiredState:  config.DesiredConfigured,
 		ProviderBindings: map[string]config.ProviderBinding{
 			"google": {
@@ -259,10 +259,10 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 				AdmissionReason:  "HOST_MISMATCH",
 			},
 			{
-				RouteID:          "jr8x2Txyoa1jPs22CROuBQ",
+				RouteID:          "fixture-publication-1",
 				Name:             "agentgateway",
 				Profile:          "managed-oauth",
-				URL:              strPtr("https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp"),
+				URL:              strPtr("https://relay.example.com/r/fixture-publication-1/mcp"),
 				LeaseID:          strPtr("lease-live-1"),
 				PublicationState: "VERIFIED",
 				DesiredEnabled:   true,
@@ -281,6 +281,15 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 			if len(args) > 0 && args[0] == "restart" {
 				restartCalled = true
 			}
+			if len(args) > 0 && args[0] == "is-active" {
+				return "active", nil
+			}
+			if len(args) > 0 && args[0] == "is-enabled" {
+				return "enabled", nil
+			}
+			if len(args) > 0 && args[0] == "show" {
+				return mockSystemdShow(args, testSystemdInvocationID), nil
+			}
 			return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n", nil
 		},
 		probeLoc: func(string, time.Duration) error { return nil },
@@ -289,11 +298,21 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 			if method == http.MethodGet && path == "/v1/agent/mcp-routes" {
 				return http.StatusOK, invBody, nil
 			}
-			if method == http.MethodGet && path == "/v1/agent/mcp-routes/jr8x2Txyoa1jPs22CROuBQ/authz/pending" {
+			if method == http.MethodGet && path == "/v1/agent/mcp-routes/fixture-publication-1/authz/pending" {
 				return http.StatusOK, []byte(`{"pending":[],"pending_transactions":[]}`), nil
 			}
 			return http.StatusNotFound, []byte("not found"), nil
 		},
+	}
+
+	// Seed live publisher runtime evidence for the already-active unit.
+	t.Setenv("INVOCATION_ID", testSystemdInvocationID)
+	if liveRec, ok, _ := store.Get("agentgateway"); ok {
+		instID, err := writeRuntimeConfigEvidence("default", liveRec, runtimeRolePublisher)
+		if err != nil {
+			t.Fatalf("writeRuntimeConfigEvidence: %v", err)
+		}
+		defer removeRuntimeConfigEvidence("default", "agentgateway", runtimeRolePublisher, instID)
 	}
 
 	rep, err := reconcileServiceOnce(store, "agentgateway", k, keyID, ops, time.Now())
@@ -306,8 +325,8 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 	if rep.State != ServiceStateServing || rep.Health != HealthReady {
 		t.Fatalf("expected SERVING/READY, got state=%s health=%s detail=%s", rep.State, rep.Health, rep.IngressDetail)
 	}
-	if rep.PublicationID != "jr8x2Txyoa1jPs22CROuBQ" {
-		t.Fatalf("expected PublicationID=jr8x2Txyoa1jPs22CROuBQ, got %q", rep.PublicationID)
+	if rep.PublicationID != "fixture-publication-1" {
+		t.Fatalf("expected PublicationID=fixture-publication-1, got %q", rep.PublicationID)
 	}
 
 	// Verify persisted ServiceRecord.
@@ -315,13 +334,13 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 	if err != nil || !ok {
 		t.Fatalf("reload agentgateway: ok=%v err=%v", ok, err)
 	}
-	if updated.PublicationID != "jr8x2Txyoa1jPs22CROuBQ" {
-		t.Fatalf("persisted PublicationID=%q, want jr8x2Txyoa1jPs22CROuBQ", updated.PublicationID)
+	if updated.PublicationID != "fixture-publication-1" {
+		t.Fatalf("persisted PublicationID=%q, want fixture-publication-1", updated.PublicationID)
 	}
-	if updated.PublicURL != "https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp" {
+	if updated.PublicURL != "https://relay.example.com/r/fixture-publication-1/mcp" {
 		t.Fatalf("persisted PublicURL=%q", updated.PublicURL)
 	}
-	if updated.Identity == nil || updated.Identity.ServiceID != "svc_agentgateway_orig" || updated.Identity.PublicationID != "jr8x2Txyoa1jPs22CROuBQ" {
+	if updated.Identity == nil || updated.Identity.ServiceID != "svc_agentgateway_orig" || updated.Identity.PublicationID != "fixture-publication-1" {
 		t.Fatalf("identity not preserved/updated: %+v", updated.Identity)
 	}
 	if updated.ProviderBindings["google"].ClientID != "cli_google_live" {
@@ -331,13 +350,13 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 		t.Fatalf("reconcile status not reset: %+v", updated.Reconcile)
 	}
 	// Redundant stub must have been consolidated and removed.
-	if _, stubExists, _ := store.Get("jr8x2Txyoa1jPs22CROuBQ"); stubExists {
+	if _, stubExists, _ := store.Get("fixture-publication-1"); stubExists {
 		t.Fatal("redundant route-ID stub record was not removed after consolidation")
 	}
 
 	// Verify `ocliv mcp url`, `ocliv service pending`, and `ocliv service approve` all resolve cleanly by service name.
 	entry, code := resolveCatalogEntry("agentgateway", config.ActiveProfile(), ops)
-	if code != apperr.ExitOK || entry.RouteID != "jr8x2Txyoa1jPs22CROuBQ" {
+	if code != apperr.ExitOK || entry.RouteID != "fixture-publication-1" {
 		t.Fatalf("resolveCatalogEntry(agentgateway) code=%d entry=%+v", code, entry)
 	}
 	if code := cmdServicePending([]string{"agentgateway", "--json"}, ops); code != apperr.ExitOK {
@@ -349,7 +368,7 @@ func TestReconcileAtomicBindingRepairConsolidatesStubAndStopsRetryLoop(t *testin
 }
 
 func TestReconcileStopsInfiniteRetriesOnPermanentHostMismatchAndAmbiguity(t *testing.T) {
-	seedEnrolledProfileForTest(t, "https://bamnlabs.duckdns.org")
+	seedEnrolledProfileForTest(t, "https://relay.example.com")
 	k, keyID, kerr := loadKeyForProfile(config.ActiveProfile())
 	if kerr != nil {
 		t.Fatalf("loadKeyForProfile: %v", kerr)
@@ -364,7 +383,7 @@ func TestReconcileStopsInfiniteRetriesOnPermanentHostMismatchAndAmbiguity(t *tes
 		LocalURL:      "http://127.0.0.1:3000/mcp",
 		Auth:          "ocliv-managed",
 		Profile:       config.ActiveProfile(),
-		RelayURL:      "https://bamnlabs.duckdns.org",
+		RelayURL:      "https://relay.example.com",
 		DesiredState:  config.DesiredEnabled,
 		SystemdUnit:   "ocliv-publisher@mismatch-svc.service",
 		PublicationID: "ZmVsWJpoGX8yC3Jcc42M5A",
@@ -373,7 +392,7 @@ func TestReconcileStopsInfiniteRetriesOnPermanentHostMismatchAndAmbiguity(t *tes
 			ServiceID:     "svc_mismatch",
 			Name:          "mismatch-svc",
 			OwnerKeyID:    keyID,
-			RelayID:       relayAuthority("https://bamnlabs.duckdns.org"),
+			RelayID:       relayAuthority("https://relay.example.com"),
 			PublicationID: "ZmVsWJpoGX8yC3Jcc42M5A",
 		},
 	}); err != nil {
@@ -401,6 +420,15 @@ func TestReconcileStopsInfiniteRetriesOnPermanentHostMismatchAndAmbiguity(t *tes
 		systemctl: func(args ...string) (string, error) {
 			if len(args) > 0 && args[0] == "restart" {
 				restartCalled = true
+			}
+			if len(args) > 0 && args[0] == "is-active" {
+				return "active", nil
+			}
+			if len(args) > 0 && args[0] == "is-enabled" {
+				return "enabled", nil
+			}
+			if len(args) > 0 && args[0] == "show" {
+				return "loaded", nil
 			}
 			return "LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n", nil
 		},

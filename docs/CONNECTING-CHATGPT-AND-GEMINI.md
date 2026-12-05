@@ -52,7 +52,7 @@ ocliv mcp url mytools
 
 Example output:
 ```text
-https://relay.example.com/r/jr8x2Txyoa1jPs22CROuBQ/mcp
+https://relay.example.com/r/example-route-a/mcp
 ```
 
 ### 3. Add the connector in ChatGPT
@@ -61,7 +61,7 @@ https://relay.example.com/r/jr8x2Txyoa1jPs22CROuBQ/mcp
 2. Click **Create** / **Add MCP Server**.
 3. Enter:
    - **Name:** `mytools` (or any display name)
-   - **MCP Server URL:** `https://relay.example.com/r/jr8x2Txyoa1jPs22CROuBQ/mcp`
+   - **MCP Server URL:** `https://relay.example.com/r/example-route-a/mcp`
    - **Authentication:** **OAuth**
 4. Click **Create / Connect**.
 
@@ -149,7 +149,7 @@ If your Google integration requires domain verification via `/.well-known/google
 
 - **Check current binding status:**
   ```sh
-  ocliv connect status mytools
+  ocliv connect status google mytools
   ```
 - **Rotate credentials cleanly (atomic cutover revoking the previous client):**
   ```sh
@@ -157,7 +157,7 @@ If your Google integration requires domain verification via `/.well-known/google
   ```
 - **Revoke the Gemini / Google client immediately:**
   ```sh
-  ocliv connect revoke mytools
+  ocliv connect revoke google mytools
   ```
   *(Once revoked, Ocliv refuses to silently resurrect the revoked grant; pass `--reconnect` explicitly to mint a fresh client.)*
 

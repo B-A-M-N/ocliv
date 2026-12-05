@@ -1,4 +1,3 @@
-import { lstatSync, readFileSync } from 'node:fs';
 import { Skybridge, customProvider } from 'skybridge/server';
 import { z } from 'zod';
 import { authorize, buildPrMetadata, safeError } from './core/ocliv.mjs';
@@ -8,6 +7,7 @@ import {
   PermissionsEnforcer,
   verifyIngressIdentity,
 } from './core/permissions.mjs';
+import { readSecureFileSync } from './core/secure-file.mjs';
 import { NativeControlPlane } from './core/control-plane.mjs';
 
 const authMode = (
@@ -41,11 +41,7 @@ function loadIngressSecret(): string {
   if (inline) return inline;
   const filePath = (process.env.OCLIV_INGRESS_SECRET_FILE ?? '').trim();
   if (!filePath) return '';
-  const st = lstatSync(filePath);
-  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o077) !== 0) {
-    throw new Error(`OCLIV_INGRESS_SECRET_FILE must be a regular 0600 file: ${filePath}`);
-  }
-  return readFileSync(filePath, 'utf8').trim();
+  return readSecureFileSync(filePath, { maxBytes: 4096, label: 'OCLIV_INGRESS_SECRET_FILE' }).content.trim();
 }
 
 const readOnly = { readOnlyHint: true, openWorldHint: false, destructiveHint: false };

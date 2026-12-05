@@ -13,37 +13,40 @@ no Funnel in the serving path. Publishers still need nothing but
   use a VPS instead; port forwarding cannot work behind CGNAT).
 - A Linux host on the LAN, reachable by you via SSH.
 - A domain (or subdomain) you control, with DNS you can edit.
-- Ports 80 and 443 forwardable (some ISPs block 80 inbound — see below).
+- Port **443/tcp** forwardable (Ocliv's production edge modes use TLS-ALPN-01 or DNS-01 on port 443 and do not require inbound port 80).
 
 ## Setup
 
 1. Pin the relay host's LAN address: in the router, bind its MAC to a
    static DHCP lease (e.g. `192.168.1.50`), or set a static IP outside
    the DHCP pool.
-2. Forward TCP 80 and 443 from the WAN to that LAN address. Port 80 is
-   needed only for ACME `http-01` issuance/renewal; 443 carries all
-   tunnel traffic.
-3. DNS: one `A` record, e.g. `relay.example.net` → your public IP.
+2. Forward **TCP 443** from the WAN to that LAN address. Port 443 carries
+   all HTTPS/WSS tunnel traffic (and TLS-ALPN-01 challenges in single-host
+   mode; wildcard mode uses outbound DNS-01).
+3. DNS: one `A` record, e.g. `relay.example.net` → your public IP
+   (plus `*.t.example.net` for the default `wildcard` edge mode).
    If the IP changes, lower the TTL (300s) and update the record, or
    use your registrar's dynamic-DNS updater. Stale DNS = failed
    issuance and failed clients; nothing in Ocliv can route around it.
 4. On the relay host, install per
-   [OPERATOR.md](/home/bamn/ocliv/docs/OPERATOR.md) public single-host
-   deployment: `ocliv relay init --domain example.net --mcp-host
-   relay.example.net --acme-email ops@example.net --out
-   ./ocliv-relay-deploy`, Caddy `Caddyfile.single-host`,
+   [OPERATOR.md](OPERATOR.md) (default `wildcard` edge mode, or
+   `--edge single-host` for MCP-only deployments without wildcard DNS):
+   `ocliv relay init --domain example.net --mcp-host relay.example.net
+   --acme-email ops@example.net --out ./ocliv-relay-deploy`, Caddy
+   `Caddyfile.single-host` (or `Caddyfile.wildcard`),
    `systemctl enable --now ocliv-relay`.
-5. Firewall on the relay host (`ufw` example): `ufw allow 80,443/tcp`
+5. Firewall on the relay host (`ufw` example): `ufw allow 443/tcp`
    and nothing else inbound. The relay itself stays on
    `127.0.0.1:8080`; Caddy is the sole public listener.
 
 ## ISP blocks port 80
 
-ACME `http-01` needs inbound 80. If it is blocked, use the wildcard
-edge instead: `ocliv relay init --edge wildcard --dns-provider
-<name> --dns-env <ENV>` with a DNS API token (DNS-01 needs only
-outbound HTTPS to your DNS provider). Wildcard also covers the
-`*.t.example.net` generic-tunnel namespace that single-host does not.
+Ocliv's production edge modes do **not** require inbound port 80:
+`single-host` uses ACME `tls-alpn-01` on port 443 (`disable_http_challenge`),
+and the default `wildcard` edge uses outbound `dns-01` via your DNS provider
+API (`ocliv relay init --edge wildcard --dns-provider <name> --dns-env <ENV>`).
+Wildcard also covers the `*.t.example.net` generic-tunnel namespace that
+single-host does not.
 
 ## Rollback
 

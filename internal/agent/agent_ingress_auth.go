@@ -6,13 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 )
 
 const (
@@ -29,31 +29,16 @@ const (
 )
 
 // LoadIngressSecretFromEnv loads the optional publisher-to-local-MCP HMAC
-// signing secret from OCLIV_INGRESS_SECRET_FILE using single-FD O_NOFOLLOW,
-// regular-file, 0600, and owner-UID checks. Returns nil when unset.
+// signing secret from OCLIV_INGRESS_SECRET_FILE via secfile single-FD O_NOFOLLOW,
+// regular-file, 0600, and owner-UID checks (SEC-002). Returns nil when unset.
 func LoadIngressSecretFromEnv() ([]byte, error) {
 	path := strings.TrimSpace(os.Getenv("OCLIV_INGRESS_SECRET_FILE"))
 	if path == "" {
 		return nil, nil
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	raw, err := secfile.ReadProtectedFile(path, 4096)
 	if err != nil {
-		return nil, fmt.Errorf("open OCLIV_INGRESS_SECRET_FILE: %w", err)
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() || (fi.Mode().Perm()&0o077) != 0 {
-		return nil, fmt.Errorf("OCLIV_INGRESS_SECRET_FILE must be a regular 0600 file")
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) {
-		return nil, fmt.Errorf("OCLIV_INGRESS_SECRET_FILE must be owned by the current user")
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, 4096))
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("OCLIV_INGRESS_SECRET_FILE: %w", err)
 	}
 	sec := strings.TrimSpace(string(raw))
 	if len(sec) < 16 {
@@ -99,6 +84,28 @@ func StripIngressAssertionHeaders(h http.Header) {
 	h.Del(HeaderIngressSig)
 }
 
+// normalizeIngressScopes filters scopes to the canonical local ingress scope
+// vocabulary and fails closed to least-privilege "ocliv:read" when empty.
+func normalizeIngressScopes(raw string) string {
+	var hasRead, hasWrite bool
+	for _, tok := range strings.Fields(raw) {
+		switch tok {
+		case "ocliv:write":
+			hasWrite = true
+			hasRead = true
+		case "ocliv:read":
+			hasRead = true
+		}
+	}
+	if hasWrite {
+		return "ocliv:read ocliv:write"
+	}
+	if hasRead {
+		return "ocliv:read"
+	}
+	return "ocliv:read"
+}
+
 // AttachVerifiedIngressHeaders strips any spoofed ingress headers and, when a
 // verified relay principal (X-Ocliv-Upstream-Sub) and route (X-Ocliv-Route)
 // are present alongside a configured ingress secret, attaches a fresh
@@ -108,10 +115,9 @@ func AttachVerifiedIngressHeaders(req *http.Request, secret []byte, route, subje
 	if len(secret) < 16 || subject == "" || route == "" {
 		return
 	}
-	if scopes == "" {
-		// Fail-closed least privilege (OCL-014.4): missing scopes NEVER default to write authority.
-		scopes = "ocliv:read"
-	}
+	// Fail-closed least privilege (OCL-014.4): missing or non-management scopes
+	// NEVER default to write authority.
+	scopes = normalizeIngressScopes(scopes)
 	reqPath := req.URL.RequestURI()
 	if reqPath == "" {
 		reqPath = "/"

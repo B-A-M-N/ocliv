@@ -221,8 +221,8 @@ func managedAuthorize(t *testing.T, h *harness, rid, clientID, pairing, verifier
 			t.Fatal(err)
 		}
 		cresp.Body.Close()
-		if cresp.StatusCode != http.StatusFound {
-			t.Fatalf("consent status=%d, want 302", cresp.StatusCode)
+		if cresp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("consent status=%d, want 303", cresp.StatusCode)
 		}
 		resp = cresp
 	}
@@ -980,8 +980,8 @@ func TestManagedAuthzConsentPageFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	cresp.Body.Close()
-	if cresp.StatusCode != http.StatusFound {
-		t.Fatalf("consent status=%d, want 302", cresp.StatusCode)
+	if cresp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("consent status=%d, want 303", cresp.StatusCode)
 	}
 	loc, err := url.Parse(cresp.Header.Get("Location"))
 	if err != nil || loc.Query().Get("code") == "" {
@@ -1002,7 +1002,7 @@ func TestManagedAuthzConsentPageFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	cresp2.Body.Close()
-	if cresp2.StatusCode == http.StatusFound {
+	if cresp2.StatusCode == http.StatusFound || cresp2.StatusCode == http.StatusSeeOther {
 		t.Fatal("consent challenge replayed")
 	}
 
@@ -1143,8 +1143,8 @@ func TestManagedAuthzConsentFormActionIsRouteScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	cresp.Body.Close()
-	if cresp.StatusCode != http.StatusFound {
-		t.Fatalf("browser-style consent status=%d, want 302", cresp.StatusCode)
+	if cresp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("browser-style consent status=%d, want 303", cresp.StatusCode)
 	}
 	loc, err := url.Parse(cresp.Header.Get("Location"))
 	if err != nil || loc.Query().Get("code") == "" {

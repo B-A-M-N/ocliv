@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 )
 
 const (
@@ -149,23 +151,9 @@ func approvalRequestsFilePath() (string, error) {
 }
 
 // withFileLock acquires an exclusive OS-level advisory lock (flock) on
-// `<targetPath>.lock` (0600) so separate processes (Control Center, MCP manage,
-// CLI) serialize transactional reads and writes safely (OCL-014.2).
+// `<targetPath>.lock` (0600) via secfile.WithFileLock (OCL-014.2, SEC-002).
 func withFileLock(targetPath string, fn func() error) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o700); err != nil {
-		return fmt.Errorf("create lock dir: %w", err)
-	}
-	lockPath := targetPath + ".lock"
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return fmt.Errorf("open lock file: %w", err)
-	}
-	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("acquire flock: %w", err)
-	}
-	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
-	return fn()
+	return secfile.WithFileLock(targetPath+".lock", fn)
 }
 
 func defaultLocalAgentPermissionsPolicy() AgentPermissionsPolicy {
@@ -208,50 +196,7 @@ func openRegularOwnerOnly0600(path string) (*os.File, error) {
 }
 
 func atomicWriteOwnerOnly0600(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".ocliv-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return fmt.Errorf("sync parent directory %s: %w", filepath.Dir(path), err)
-	}
-	syncErr := dir.Sync()
-	closeErr := dir.Close()
-	if syncErr != nil {
-		return fmt.Errorf("sync parent directory %s: %w", filepath.Dir(path), syncErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close parent directory %s: %w", filepath.Dir(path), closeErr)
-	}
-	return nil
+	return secfile.WriteAtomic(path, data, 0o600)
 }
 
 func flagsToActions(f *AgentPermissionsFlags) []string {

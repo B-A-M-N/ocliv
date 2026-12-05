@@ -1,13 +1,15 @@
 #!/bin/sh
 # install-relay.sh — signed GitHub Release bootstrap installer for Ocliv (Linux)
 #
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/B-A-M-N/ocliv/master/packaging/install/install-relay.sh | sudo sh
-#   sh install-relay.sh [--version v0.1.0] [--dir /usr/local/bin]
+# Recommended (least-privilege, version-pinned — downloads and verifies
+# unprivileged, elevating via sudo ONLY for the final binary install):
+#   curl -fsSL https://github.com/B-A-M-N/ocliv/releases/download/vX.Y.Z/install-relay.sh -o install-relay.sh
+#   sh install-relay.sh --version vX.Y.Z [--dir /usr/local/bin] [--min-sequence N]
 #
 # Downloads release-manifest.json, release-manifest.json.sig, and the platform
 # binary from GitHub Releases, verifies the Ed25519 signature against the
-# embedded release trust root, verifies SHA-256, and installs atomically.
+# embedded release trust root, enforces release_sequence anti-rollback,
+# verifies SHA-256, and installs atomically.
 # Requirements: curl or wget, sha256sum, openssl 3+, uname (no Go/Git/Docker).
 
 set -eu
@@ -15,6 +17,8 @@ set -eu
 REPO="${OCLIV_GITHUB_REPO:-B-A-M-N/ocliv}"
 VERSION="${OCLIV_VERSION:-latest}"
 INSTALL_DIR="${OCLIV_INSTALL_DIR:-}"
+MIN_SEQUENCE="${OCLIV_MIN_RELEASE_SEQUENCE:-0}"
+SEQ_STATE_FILE="${OCLIV_RELEASE_STATE_FILE:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -22,8 +26,10 @@ while [ $# -gt 0 ]; do
         --version=*) VERSION="${1#*=}"; shift ;;
         --dir) INSTALL_DIR="$2"; shift 2 ;;
         --dir=*) INSTALL_DIR="${1#*=}"; shift ;;
+        --min-sequence) MIN_SEQUENCE="$2"; shift 2 ;;
+        --min-sequence=*) MIN_SEQUENCE="${1#*=}"; shift ;;
         -h|--help)
-            echo "usage: $0 [--version latest|vX.Y.Z] [--dir PATH]"
+            echo "usage: $0 [--version latest|vX.Y.Z] [--dir PATH] [--min-sequence N]"
             exit 0 ;;
         *) echo "error: unknown argument $1" >&2; exit 1 ;;
     esac
@@ -56,7 +62,6 @@ if [ -z "$INSTALL_DIR" ]; then
         INSTALL_DIR="${HOME}/.local/bin"
     fi
 fi
-mkdir -p "$INSTALL_DIR"
 DEST="${INSTALL_DIR}/ocliv"
 
 if [ "$VERSION" = "latest" ]; then
@@ -147,6 +152,35 @@ done
 IFS="$OLD_IFS"
 [ "$VERIFIED" -eq 1 ] || die "release-manifest.json signature verification failed against trusted keys"
 
+# Enforce production manifest invariants and monotonic release_sequence
+# anti-rollback matching the native installer (SEC-002).
+NON_PROD="$(awk '/"non_production"[[:space:]]*:[[:space:]]*true/ { print "true"; exit }' "$MANIFEST")"
+[ "$NON_PROD" != "true" ] || die "refusing non-production release manifest"
+
+RELEASE_SEQ="$(awk '/"release_sequence"/ { gsub(/.*"release_sequence"[[:space:]]*:[[:space:]]*/, ""); gsub(/[^0-9].*/, ""); print; exit }' "$MANIFEST")"
+case "$RELEASE_SEQ" in
+    ""|*[!0-9]*) die "release-manifest.json missing valid numeric release_sequence" ;;
+esac
+if [ -z "$SEQ_STATE_FILE" ]; then
+    if [ "$(id -u)" = "0" ]; then
+        SEQ_STATE_FILE="/var/lib/ocliv/release-sequence"
+    else
+        SEQ_STATE_FILE="${XDG_STATE_HOME:-${HOME}/.local/state}/ocliv/release-sequence"
+    fi
+fi
+PREV_SEQ="$MIN_SEQUENCE"
+if [ -f "$SEQ_STATE_FILE" ]; then
+    _stored="$(tr -d ' \t\r\n' < "$SEQ_STATE_FILE" 2>/dev/null || true)"
+    case "$_stored" in
+        ""|*[!0-9]*) ;;
+        *) [ "$_stored" -gt "$PREV_SEQ" ] && PREV_SEQ="$_stored" ;;
+    esac
+fi
+if [ "$RELEASE_SEQ" -lt "$PREV_SEQ" ]; then
+    die "anti-rollback: manifest release_sequence (${RELEASE_SEQ}) is older than required minimum (${PREV_SEQ})"
+fi
+info "verified release_sequence (${RELEASE_SEQ} >= ${PREV_SEQ})"
+
 EXPECTED_SHA="$(awk -v art="\"${ARTIFACT}\"" '
     $0 ~ art { found=1 }
     found && /"sha256"/ {
@@ -168,9 +202,22 @@ info "verified SHA-256 (${ACTUAL_SHA})"
 chmod 0755 "$BIN"
 "$BIN" version >/dev/null 2>&1 || die "downloaded binary failed self-check"
 
+# Elevate privileges ONLY for the final atomic install transaction when the
+# destination directory is not writable by the current user (SEC-002).
 TMP_DEST="${INSTALL_DIR}/.ocliv.new.$$"
-cp "$BIN" "$TMP_DEST"
-chmod 0755 "$TMP_DEST"
-mv -f "$TMP_DEST" "$DEST"
+if [ "$(id -u)" = "0" ] || { mkdir -p "$INSTALL_DIR" 2>/dev/null && [ -w "$INSTALL_DIR" ]; }; then
+    mkdir -p "$INSTALL_DIR"
+    cp "$BIN" "$TMP_DEST"
+    chmod 0755 "$TMP_DEST"
+    mv -f "$TMP_DEST" "$DEST"
+else
+    command -v sudo >/dev/null 2>&1 || die "${INSTALL_DIR} is not writable and sudo is unavailable"
+    info "elevating via sudo only for final binary installation into ${INSTALL_DIR}"
+    sudo mkdir -p "$INSTALL_DIR"
+    sudo install -m 0755 "$BIN" "$TMP_DEST"
+    sudo mv -f "$TMP_DEST" "$DEST"
+fi
+mkdir -p "$(dirname "$SEQ_STATE_FILE")" 2>/dev/null || true
+printf '%s\n' "$RELEASE_SEQ" > "$SEQ_STATE_FILE" 2>/dev/null || true
 info "installed Ocliv to ${DEST}"
 "$DEST" version

@@ -20,7 +20,7 @@ test('OCL-013 verified ocliv-ingress-v2 rejects spoofing, replay, method/path ta
     method: 'POST',
     path: '/mcp',
     host: '127.0.0.1:3000',
-    route: 'jr8x2Txyoa1jPs22CROuBQ',
+    route: 'fixture-publication-1',
     subject: 'agent-ops',
     scopes: ['ocliv:read', 'ocliv:write'],
     timestampSec: now,
@@ -30,7 +30,7 @@ test('OCL-013 verified ocliv-ingress-v2 rejects spoofing, replay, method/path ta
   const validHeaders = {
     host: '127.0.0.1:3000',
     'x-ocliv-verified-subject': 'agent-ops',
-    'x-ocliv-verified-route': 'jr8x2Txyoa1jPs22CROuBQ',
+    'x-ocliv-verified-route': 'fixture-publication-1',
     'x-ocliv-verified-scopes': 'ocliv:read ocliv:write',
     'x-ocliv-ingress-ts': String(now),
     'x-ocliv-ingress-nonce': nonce,
@@ -49,7 +49,7 @@ test('OCL-013 verified ocliv-ingress-v2 rejects spoofing, replay, method/path ta
     replayCache: cache,
   });
   assert.equal(ok.subject, 'agent-ops');
-  assert.equal(ok.route, 'jr8x2Txyoa1jPs22CROuBQ');
+  assert.equal(ok.route, 'fixture-publication-1');
 
   // Replaying the exact same signed assertion MUST fail closed.
   assert.throws(
@@ -197,8 +197,8 @@ test('OCL-013 NativeControlPlane filters list_services, enforces config conflict
           desired_state: 'enabled',
           state: 'SERVING',
           health: 'READY',
-          publication_id: 'jr8x2Txyoa1jPs22CROuBQ',
-          public_url: 'https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp',
+          publication_id: 'fixture-publication-1',
+          public_url: 'https://relay.example.com/r/fixture-publication-1/mcp',
           auth_profile: 'ocliv-managed',
           pairing_secret: 'MUST_NEVER_LEAK',
         }),
@@ -208,8 +208,8 @@ test('OCL-013 NativeControlPlane filters list_services, enforces config conflict
     if (cmd === 'mcp url agentgateway --json') {
       return {
         stdout: JSON.stringify({
-          route_id: 'jr8x2Txyoa1jPs22CROuBQ',
-          url: 'https://bamnlabs.duckdns.org/r/jr8x2Txyoa1jPs22CROuBQ/mcp',
+          route_id: 'fixture-publication-1',
+          url: 'https://relay.example.com/r/fixture-publication-1/mcp',
           auth_method: 'ocliv-managed',
           relay_state: 'VERIFIED',
         }),

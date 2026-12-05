@@ -18,6 +18,7 @@ package relay
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,6 +34,18 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/protocol"
 	"github.com/B-A-M-N/ocliv/internal/proxy"
 )
+
+type visitorTLSConnKey struct{}
+
+// TLSVisitorConnContext retains the transport for aborting a TLS HTTP/1
+// response. An expired write deadline alone can make net/http attempt a
+// blocking TLS close-notify while it handles the write error.
+func TLSVisitorConnContext(ctx context.Context, conn net.Conn) context.Context {
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		return context.WithValue(ctx, visitorTLSConnKey{}, tlsConn.NetConn())
+	}
+	return ctx
+}
 
 // errUploadStopped tells the upload worker to exit without a terminal
 // frame: main already handled (or is handling) the outcome.
@@ -65,7 +78,8 @@ type httpExchange struct {
 	stream net.Conn
 	t      *routeTarget
 
-	ctx context.Context
+	ctx        context.Context
+	visitorCtx context.Context
 
 	// wmu serializes stream frames: the upload worker emits DATA only
 	// and reports one outcome, while the coordinator emits the terminal
@@ -92,7 +106,8 @@ type httpExchange struct {
 	// the stall: each side's stall is held against that side (P0-06 vs
 	// P1-9 reconciliation). Advisory only; consulted on the 1s tick
 	// after a full idle window, never on a hot path.
-	uploadWriting atomic.Bool
+	uploadWriting    atomic.Bool
+	bodyReadComplete atomic.Bool
 
 	uploadDone   chan uploadOutcome
 	uploadFailed chan struct{}
@@ -106,19 +121,29 @@ type httpExchange struct {
 	payload     []byte
 	haveHead    bool
 	uploadClean bool
+	// sendRequestTrailers controls whether sanitized visitor request trailers
+	// are emitted on FRequestEnd (negotiated via CapabilityRequestTrailersV1).
+	sendRequestTrailers bool
 	// headStatus is the committed response status, parsed in run() before
 	// the head is written. streamBody uses it to decide whether the
 	// terminal frame must wait for the upload outcome (Finding 5).
 	headStatus int
+	completed  bool
 }
 
-func newHTTPExchange(s *Server, w http.ResponseWriter, r *http.Request, stream net.Conn, t *routeTarget) *httpExchange {
+func newHTTPExchange(s *Server, w http.ResponseWriter, r *http.Request, stream net.Conn, t *routeTarget, sendReqTrailers ...bool) *httpExchange {
+	reqTr := false
+	if len(sendReqTrailers) > 0 {
+		reqTr = sendReqTrailers[0]
+	}
 	x := &httpExchange{
-		srv: s, w: w, r: r, stream: stream, t: t, ctx: r.Context(),
-		uploadDone:   make(chan uploadOutcome, 1),
-		uploadFailed: make(chan struct{}),
-		uploadOk:     make(chan struct{}),
-		headArrived:  make(chan headOutcome, 1),
+		srv: s, w: w, r: r, stream: asExchangeStream(stream), t: t,
+		ctx: r.Context(), visitorCtx: r.Context(),
+		sendRequestTrailers: reqTr,
+		uploadDone:          make(chan uploadOutcome, 1),
+		uploadFailed:        make(chan struct{}),
+		uploadOk:            make(chan struct{}),
+		headArrived:         make(chan headOutcome, 1),
 	}
 	x.lastProgress.Store(time.Now().UnixNano())
 	return x
@@ -126,8 +151,17 @@ func newHTTPExchange(s *Server, w http.ResponseWriter, r *http.Request, stream n
 
 // serveHTTP streams one request body up and one response down with bounded
 // buffers and incremental flushing (E05, E11).
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, stream net.Conn, _ string, t *routeTarget) {
-	newHTTPExchange(s, w, r, stream, t).run()
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request, stream net.Conn, t *routeTarget, visitorCtx context.Context, sendReqTrailers bool) {
+	x := newHTTPExchange(s, w, r, stream, t, sendReqTrailers)
+	x.visitorCtx = visitorCtx
+	if observer, ok := w.(interface{ exchangeFinished(bool) }); ok {
+		defer func() { observer.exchangeFinished(x.completed) }()
+	}
+	x.run()
+}
+
+func (x *httpExchange) admitResponse() bool {
+	return !x.stopped.Load() && asExchangeStream(x.stream).admit(x.ctx)
 }
 
 // writeFrame emits one frame unless the exchange already stopped.
@@ -137,7 +171,7 @@ func (x *httpExchange) writeFrame(ft byte, p []byte) error {
 	}
 	x.wmu.Lock()
 	defer x.wmu.Unlock()
-	if x.stopped.Load() {
+	if x.stopped.Load() || !asExchangeStream(x.stream).admit(x.ctx) {
 		return errUploadStopped
 	}
 	if err := protocol.WriteFrame(x.stream, ft, p); err != nil {
@@ -158,10 +192,11 @@ func (x *httpExchange) markStopped() { x.stopped.Store(true) }
 // completed upload.
 func (x *httpExchange) abort(code, reason string) {
 	x.stopped.Store(true)
+	defer asExchangeStream(x.stream).interrupt()
 	if x.wmu.TryLock() {
 		defer x.wmu.Unlock()
 		if !x.endSent {
-			_ = sendAbort(x.stream, code, reason)
+			boundedAbort(x.stream, code, reason)
 		}
 	}
 }
@@ -171,6 +206,8 @@ func (x *httpExchange) abort(code, reason string) {
 // upload is never stuck behind a withheld head (no half-close deadlock
 // either way).
 func (x *httpExchange) run() {
+	stopInterrupt := context.AfterFunc(x.ctx, asExchangeStream(x.stream).interrupt)
+	defer stopInterrupt()
 	// Three distinct deadlines (Finding 2): the lease TTL is the absolute
 	// bound (checked per upload read, per stream frame, and on timer
 	// fire); the coordinator timer below is an upload-IDLE policy until
@@ -202,6 +239,10 @@ func (x *httpExchange) run() {
 	if x.waitHead() {
 		return
 	}
+	if !x.admitResponse() {
+		x.rejectCancelledHead()
+		return
+	}
 	if x.ftype == protocol.FAbort {
 		http.Error(x.w, "upstream error", http.StatusBadGateway)
 		return
@@ -216,7 +257,23 @@ func (x *httpExchange) run() {
 		return
 	}
 	x.headStatus = rh.Status
-	proxy.ResponseHeadersToPublic(x.w.Header(), rh.Headers)
+	proxy.ResponseHeaderFieldsToPublic(x.w.Header(), rh.HeaderFields, rh.Headers)
+	// A fixed-length HTTP/1.1 response appears complete once its last byte
+	// arrives, even if the publisher never supplies an authorized END.
+	// Keep bodyless metadata (including HEAD representation length) intact.
+	if x.r.ProtoMajor == 1 && x.r.ProtoMinor >= 1 && x.r.Method != http.MethodHead &&
+		rh.Status >= 200 && rh.Status != http.StatusNoContent && rh.Status != http.StatusNotModified {
+		x.w.Header().Del("Content-Length")
+	}
+	for _, tr := range rh.DeclaredTrailers {
+		if tr != "" {
+			x.w.Header().Add("Trailer", tr)
+		}
+	}
+	if !x.admitResponse() {
+		tearDownResponse(x.w)
+		return
+	}
 	x.w.WriteHeader(rh.Status)
 	x.streamBody()
 }
@@ -235,7 +292,15 @@ func (x *httpExchange) runUpload() {
 		x.uploadDone <- uploadOutcome{abandoned: true}
 	}
 	sendEnd := func() error {
-		endRaw, _ := protocol.MarshalJSON(protocol.EndFrame{Type: "request_end"})
+		end := protocol.EndFrame{Type: "request_end"}
+		if x.sendRequestTrailers && len(x.r.Trailer) > 0 {
+			trFields := proxy.SanitizeTrailerFields(x.r.Trailer)
+			if len(trFields) > 0 {
+				end.TrailerFields = trFields
+				end.Trailers = proxy.FlattenHeaderFields(trFields, false)
+			}
+		}
+		endRaw, _ := protocol.MarshalJSON(end)
 		return x.writeFrame(protocol.FRequestEnd, endRaw)
 	}
 	if x.r.Body == nil {
@@ -260,6 +325,9 @@ func (x *httpExchange) runUpload() {
 		}
 		x.uploadWriting.Store(false) // about to block reading the visitor (or already blocked there)
 		n, re := x.r.Body.Read(buf)
+		if re == io.EOF {
+			x.bodyReadComplete.Store(true)
+		}
 		if n > 0 {
 			total += int64(n)
 			if total > protocol.MaxBodyBytes {
@@ -324,7 +392,7 @@ func (x *httpExchange) headErr(h headOutcome) bool {
 	}
 	select {
 	case <-x.ctx.Done():
-		x.markStopped()
+		x.rejectCancelledHead()
 		return true // client went away; cleanup via defer
 	default:
 	}
@@ -337,7 +405,12 @@ func (x *httpExchange) headErr(h headOutcome) bool {
 // is terminally answered (or abandoned): return.
 func (x *httpExchange) onUpload(up uploadOutcome) bool {
 	if up.abandoned {
-		return true // stopped from elsewhere; terminal already handled
+		if x.ctx.Err() != nil {
+			x.rejectCancelledHead()
+		} else {
+			http.Error(x.w, "upstream exchange stopped", http.StatusBadGateway)
+		}
+		return true
 	}
 	if up.failStatus != 0 {
 		if up.failCode != "" {
@@ -411,6 +484,18 @@ func (x *httpExchange) timeoutHead() {
 	http.Error(x.w, "agent did not respond in time", http.StatusGatewayTimeout)
 }
 
+func (x *httpExchange) rejectCancelledHead() {
+	// net/http can cancel the visitor context before Body.Read reports the
+	// truncated upload. A closed visitor with an unread body is a bad request.
+	if x.visitorCtx.Err() != nil && x.r.Body != nil && x.r.Body != http.NoBody && !x.bodyReadComplete.Load() {
+		x.abort("cancelled", "request body incomplete")
+		http.Error(x.w, "request body incomplete", http.StatusBadRequest)
+		return
+	}
+	x.markStopped()
+	http.Error(x.w, "exchange cancelled", http.StatusUnauthorized)
+}
+
 // waitHead settles the response head. True means the request was
 // terminally answered (or abandoned): the caller must return.
 func (x *httpExchange) waitHead() bool {
@@ -439,7 +524,7 @@ func (x *httpExchange) waitHead() bool {
 				x.ftype, x.payload = h.ftype, h.payload
 				x.haveHead = true
 			case <-x.ctx.Done():
-				x.markStopped()
+				x.rejectCancelledHead()
 				return true
 			case <-x.headDeadline.C:
 				select {
@@ -500,7 +585,7 @@ func (x *httpExchange) waitHead() bool {
 				// above, so this surrenders nothing known — and
 				// markStopped also releases a still-running upload
 				// worker instead of leaving it for the deadline.
-				x.markStopped()
+				x.rejectCancelledHead()
 				return true
 			}
 		case <-x.headDeadline.C:
@@ -562,51 +647,59 @@ func (x *httpExchange) uploadIdleExpired() bool {
 // mid-stream still aborts it: expiry bounds in-flight requests, not just
 // new admissions (R4).
 func (x *httpExchange) streamBody() {
-	flusher, _ := x.w.(http.Flusher)
+	stream := asExchangeStream(x.stream)
+	visitor := http.NewResponseController(x.w)
+	leaseCtx, stopLease := context.WithCancel(x.ctx)
+	bodyDone := make(chan struct{})
 	interruptDone := make(chan struct{})
 	go func() {
-		if x.t.ExpiresAt.IsZero() {
-			select {
-			case <-x.ctx.Done():
-				_ = x.stream.Close()
-				x.abort("cancelled", "visitor went away")
-			case <-interruptDone:
-			}
+		select {
+		case <-leaseCtx.Done():
+		case <-x.uploadFailed:
+		case <-bodyDone:
+			close(interruptDone)
 			return
 		}
-		timer := time.NewTimer(max(time.Duration(0), time.Until(x.t.ExpiresAt)))
-		defer timer.Stop()
-		for {
-			select {
-			case <-x.ctx.Done():
-				_ = x.stream.Close()
-				x.abort("cancelled", "visitor went away")
-				return
-			case <-interruptDone:
-				return
-			case <-timer.C:
-				expiry, active := x.srv.currentLeaseExpiry(x.t)
-				if active && (expiry.IsZero() || expiry.After(time.Now().UTC())) {
-					if expiry.IsZero() {
-						// The authoritative row no longer has a TTL.
-						return
-					}
-					timer.Reset(time.Until(expiry))
-					continue
-				}
-				// Close first so a blocked ABORT write cannot prevent the
-				// response reader from being interrupted on a quiet stream.
-				_ = x.stream.Close()
-				x.abort("cancelled", "lease ttl expired or lease closed")
-				return
-			}
+		// Close a dedicated TLS HTTP/1 transport without a close-notify.
+		// HTTP/2 uses a stream-local deadline to keep siblings connected.
+		var tlsTransport net.Conn
+		if x.r != nil && x.r.ProtoMajor == 1 {
+			tlsTransport, _ = x.r.Context().Value(visitorTLSConnKey{}).(net.Conn)
+		}
+		if tlsTransport != nil {
+			_ = tlsTransport.Close()
+		} else {
+			_ = visitor.SetWriteDeadline(time.Now())
+		}
+		closeTransport := stream.stopIO()
+		close(interruptDone)
+		if closeTransport {
+			stream.closeTransport()
 		}
 	}()
-	defer close(interruptDone)
+	defer func() {
+		close(bodyDone)
+		<-interruptDone // do not use the ResponseWriter after the handler returns
+		stopLease()
+	}()
+	go x.srv.watchExchangeLease(leaseCtx, x.t, func() {
+		x.markStopped()
+		stopLease()
+	})
+	// Send committed headers before waiting on a quiet publisher. With an
+	// in-flight upload, let the existing data path drive the first flush.
+	if x.r != nil && (x.uploadClean || x.r.Body == http.NoBody) {
+		if err := visitor.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			x.abort("cancelled", "visitor head flush failed")
+			tearDownResponse(x.w)
+			return
+		}
+	}
 	for {
 		select {
 		case <-x.ctx.Done():
 			x.abort("cancelled", "visitor went away")
+			tearDownResponse(x.w)
 			return
 		case <-x.uploadFailed:
 			// The upload failed after an early head: the request never
@@ -632,7 +725,7 @@ func (x *httpExchange) streamBody() {
 		// Closing a yamux stream can still leave already-buffered frames
 		// readable. Once the expiry or another abort wins, none of those
 		// frames may complete the committed visitor response cleanly.
-		if x.stopped.Load() {
+		if x.stopped.Load() || !stream.admit(x.ctx) {
 			tearDownResponse(x.w)
 			return
 		}
@@ -641,17 +734,21 @@ func (x *httpExchange) streamBody() {
 			metrics.Global.BytesDown.Add(uint64(len(data)))
 			if _, err := x.w.Write(data); err != nil {
 				x.abort("cancelled", "visitor write failed")
+				tearDownResponse(x.w)
 				return
 			}
-			if flusher != nil {
-				flusher.Flush() // SSE incrementally (E11)
+			if err := visitor.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				x.abort("cancelled", "visitor flush failed")
+				tearDownResponse(x.w)
+				return
 			}
 		case protocol.FResponseEnd:
 			var end protocol.EndFrame
-			_ = json.Unmarshal(data, &end)
-			// Trailers announced before WriteHeader would be needed for
-			// correctness; our protocol delivers them here for observance.
-			_ = end
+			if err := json.Unmarshal(data, &end); err != nil {
+				x.markStopped()
+				tearDownResponse(x.w)
+				return
+			}
 			// A complete success must not be reported for a request that
 			// never completed upstream (Finding 5): when the head arrived
 			// early with a success status and the upload outcome is still
@@ -665,6 +762,12 @@ func (x *httpExchange) streamBody() {
 					return
 				}
 			}
+			if x.stopped.Load() || !stream.admit(x.ctx) {
+				tearDownResponse(x.w)
+				return
+			}
+			proxy.ApplyResponseTrailersToPublic(x.w.Header(), end.TrailerFields, end.Trailers)
+			x.completed = true
 			x.markStopped()
 			return
 		case protocol.FAbort:
@@ -752,11 +855,14 @@ func (x *httpExchange) awaitUploadOutcome(requestIgnored bool) bool {
 // chunked stream cleanly and fabricate a complete delivery. Only an
 // abrupt close is observable as truncated (P0-05, acceptance).
 func tearDownResponse(w http.ResponseWriter) {
-	if hj, ok := w.(http.Hijacker); ok {
-		if conn, _, err := hj.Hijack(); err == nil {
-			conn.Close()
-			return
+	if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+		// Hijack clears the write deadline. Close the transport directly so
+		// TLS cannot block sending a close-notify to a non-reading visitor.
+		if tlsConn, ok := conn.(*tls.Conn); ok {
+			conn = tlsConn.NetConn()
 		}
+		_ = conn.Close()
+		return
 	}
 	// No hijack support (e.g. HTTP/2): ErrAbortHandler is recovered
 	// per-request by net/http and closes the connection without a

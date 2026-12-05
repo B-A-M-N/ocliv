@@ -249,9 +249,19 @@ func prepareTunnel(opts tunnelOptions) (tunnelReady, int) {
 // out the timeout (P1-02).
 func runTunnel(ctx context.Context, ready tunnelReady) (agent.Attached, *tunnelLive, int, bool) {
 	events := newAttachEvents()
-	ready.runner.OnAttach = events.onAttach
+	ready.runner.OnAttach = func(a agent.Attached) {
+		if err := recordActivePublisherAttachment(ready.runner.KeyID, a.SessionID, a.Generation); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to persist runtime attachment evidence: %v\n", err)
+		}
+		events.onAttach(a)
+	}
 	showJSON := ready.opts.showJSON
 	ready.runner.OnState = func(state string) {
+		if state == "RECONNECTING" || state == "CLOSED" {
+			if err := clearActivePublisherAttachment(); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to clear runtime attachment evidence: %v\n", err)
+			}
+		}
 		if state == "RECONNECTING" && !showJSON {
 			fmt.Fprintln(os.Stderr, "… reconnecting (public traffic gets 503 until resume)")
 		}

@@ -13,6 +13,7 @@ SKIP_TESTS=0
 ALLOW_MISSING_TOOLS=0
 PRODUCTION_MODE=0
 RELEASE_SEQUENCE="${OCLIV_RELEASE_SEQUENCE:-}"
+RELEASE_VERSION=""
 REF="HEAD"
 
 while [ $# -gt 0 ]; do
@@ -21,16 +22,25 @@ while [ $# -gt 0 ]; do
     --skip-tests) SKIP_TESTS=1; shift ;;
     --allow-missing-tools) ALLOW_MISSING_TOOLS=1; shift ;;
     --release-sequence) RELEASE_SEQUENCE="$2"; shift 2 ;;
+    --release-version) RELEASE_VERSION="$2"; shift 2 ;;
     --release-sequence=*) RELEASE_SEQUENCE="${1#*=}"; shift ;;
     -h|--help)
-      echo "Usage: $0 [--production] [--release-sequence N] [--skip-tests] [--allow-missing-tools] [COMMIT_SHA]"
+      echo "Usage: $0 [--production] [--release-sequence N --release-version vX.Y.Z] [--skip-tests] [--allow-missing-tools] [COMMIT_SHA]"
       exit 0
       ;;
     *) REF="$1"; shift ;;
   esac
 done
 
+if [[ -n "$RELEASE_VERSION" && ! "$RELEASE_VERSION" =~ ^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]]; then
+  echo "error: --release-version must be vX.Y.Z" >&2
+  exit 1
+fi
 if [ "$PRODUCTION_MODE" -eq 1 ]; then
+  if [ -z "$RELEASE_VERSION" ]; then
+    echo "error: --production requires --release-version vX.Y.Z" >&2
+    exit 1
+  fi
   if [ "$SKIP_TESTS" -eq 1 ] || [ "$ALLOW_MISSING_TOOLS" -eq 1 ] || [ "${OCLIV_UNSIGNED_DEV:-}" = "true" ]; then
     echo "error: --production forbids --skip-tests, --allow-missing-tools, and OCLIV_UNSIGNED_DEV=true" >&2
     exit 1
@@ -49,6 +59,10 @@ BUILD_TIME="$(git -C "$ROOT" show -s --format=%cI "$SHA")"
 export SOURCE_DATE_EPOCH="$COMMIT_EPOCH"
 
 OUT="$ROOT/dist/$SHA"
+if [ -e "$OUT/release-manifest.json.sig" ]; then
+  echo "error: a signed bundle already exists for this commit" >&2
+  exit 1
+fi
 mkdir -p "$OUT"
 
 WT="$(mktemp -d "${TMPDIR:-/tmp}/ocliv-release-${SHA:0:12}.XXXXXX")"
@@ -79,7 +93,7 @@ go vet ./...
 if [ "$SKIP_TESTS" -eq 0 ]; then
   echo "==> Running full test suite and race gates"
   go test ./... -count=1 -timeout=420s
-  go test -race ./internal/authz ./internal/cli ./internal/protocol ./internal/identity ./internal/config ./internal/agent ./internal/store ./internal/lease ./internal/setup -count=1 -timeout=420s
+  go test -race ./internal/authz ./internal/cli ./internal/protocol ./internal/identity ./internal/config ./internal/agent ./internal/store ./internal/lease ./internal/setup -count=1 -timeout=300s
   go test -race ./internal/relay -count=1 -timeout=900s
 fi
 
@@ -122,8 +136,14 @@ if command -v cyclonedx-gomod >/dev/null 2>&1; then
   echo "==> Generating CycloneDX SBOM via cyclonedx-gomod"
   SBOM_FILE="sbom.cdx.json"
   SBOM_TOOL="cyclonedx-gomod"
-  SBOM_TOOL_VERSION="$(cyclonedx-gomod version 2>/dev/null | head -1 || echo unknown)"
-  GOFLAGS="-buildvcs=false" cyclonedx-gomod mod -json -output "$OUT/$SBOM_FILE" .
+  SBOM_TOOL_VERSION="$(cyclonedx-gomod version | awk '/^Version:/ {print $2}')"
+  if [[ ! "$SBOM_TOOL_VERSION" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+    echo "error: cannot identify the CycloneDX generator version" >&2
+    exit 1
+  fi
+  GOFLAGS="-buildvcs=false" cyclonedx-gomod mod -json -output-version 1.6 -notimestamp -noserial -output "$OUT/$SBOM_FILE" .
+  python3 scripts/release/release_sbom.py "$OUT/$SBOM_FILE" "${RELEASE_VERSION:-$SHA}" "$SHA" \
+    "$OUT/go-version-m-amd64.txt" "$OUT/go-version-m-arm64.txt"
 else
   if [ "$PRODUCTION_MODE" -eq 1 ] || [ "$ALLOW_MISSING_TOOLS" -eq 0 ]; then
     echo "error: canonical SBOM generator cyclonedx-gomod is not installed (install: go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@latest)" >&2
@@ -188,11 +208,11 @@ if [ -z "$RELEASE_SEQUENCE" ]; then
   RELEASE_SEQUENCE="$(git -C "$ROOT" rev-list --count "$SHA")"
 fi
 
-python3 - "$OUT/release-manifest.json" "$SHA" "$BUILD_TIME" "$SOURCE_DATE_EPOCH" "$RELEASE_SEQUENCE" "$GO_VER" "$AMD64_SHA" "$ARM64_SHA" "$SBOM_FILE" "$SBOM_SHA" "$SBOM_TOOL" "$SBOM_TOOL_VERSION" "$GOVULN_STATUS" "$BUILD_CMD" "$OUT/ocliv-version.json" "$SIGNING_KEY_ID" "$NON_PRODUCTION" <<'PY'
+python3 - "$OUT/release-manifest.json" "$SHA" "$BUILD_TIME" "$SOURCE_DATE_EPOCH" "$RELEASE_SEQUENCE" "$GO_VER" "$AMD64_SHA" "$ARM64_SHA" "$SBOM_FILE" "$SBOM_SHA" "$SBOM_TOOL" "$SBOM_TOOL_VERSION" "$GOVULN_STATUS" "$BUILD_CMD" "$OUT/ocliv-version.json" "$SIGNING_KEY_ID" "$NON_PRODUCTION" "$RELEASE_VERSION" <<'PY'
 import json, pathlib, sys
 (manifest_path, sha, build_time, epoch, rel_seq, go_ver, amd64_sha, arm64_sha,
  sbom_file, sbom_sha, sbom_tool, sbom_tool_ver, govuln, build_cmd, ver_json_path,
- signing_key_id, non_prod) = sys.argv[1:]
+ signing_key_id, non_prod, release_version) = sys.argv[1:]
 ver_info = {}
 p = pathlib.Path(ver_json_path)
 if p.exists():
@@ -228,6 +248,16 @@ manifest = {
     "sbom": {"sha256": sbom_sha, "name": sbom_file},
     "build_command": build_cmd,
 }
+if sbom_file.endswith(".cdx.json"):
+    manifest["provenance"]["sbom"].update({
+        "spec_version": "1.6",
+        "module": "github.com/B-A-M-N/ocliv",
+        "module_version": release_version or sha,
+        "source_commit": sha,
+        "source_url": f"https://github.com/B-A-M-N/ocliv/tree/{sha}",
+    })
+if release_version:
+    manifest["release_version"] = release_version
 pathlib.Path(manifest_path).write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 

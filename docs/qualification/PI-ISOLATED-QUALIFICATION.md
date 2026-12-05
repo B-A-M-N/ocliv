@@ -1,6 +1,6 @@
 # Isolated Pi loopback qualification
 
-This procedure qualifies an exact ARM64 candidate on PiInDaSky without
+This procedure qualifies an exact ARM64 candidate on qualification-host without
 stopping, restarting, or connecting to the production relay. The driver starts
 its own relay on loopback, uses a fresh database, and creates its own staging
 publisher identity. It refuses occupied ports and an existing database path.
@@ -8,23 +8,23 @@ publisher identity. It refuses occupied ports and an existing database path.
 ## Build the exact candidate
 
 Use a clean detached checkout of the commit being qualified. Store durable
-build output under `/home/bamn/ocliv-stage`, never `/tmp`.
+build output under `~/ocliv-stage`, never `/tmp`.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -buildvcs=false -trimpath \
-  -ldflags='-s -w' -o /home/bamn/ocliv-stage/builds/<commit>/ocliv-arm64 ./cmd/ocliv
-sha256sum /home/bamn/ocliv-stage/builds/<commit>/ocliv-arm64
+  -ldflags='-s -w' -o ~/ocliv-stage/builds/<commit>/ocliv-arm64 ./cmd/ocliv
+sha256sum ~/ocliv-stage/builds/<commit>/ocliv-arm64
 ```
 
 Record the full source commit and artifact digest before copying the artifact.
 
-## Run on PiInDaSky
+## Run on qualification-host
 
 Choose a new, commit-specific stage path. Do not reuse a previous qualification
-directory. The path and its contents are owned by `bamn`; no `sudo` is used.
+directory. The path and its contents are owned by `operator`; no `sudo` is used.
 
 ```sh
-STAGE=/home/bamn/ocliv-stage/stage-<commit>-<date>
+STAGE=~/ocliv-stage/stage-<commit>-<date>
 install -d -m 0700 "$STAGE"
 install -m 0755 ocliv-arm64 "$STAGE/ocliv-arm64"
 install -m 0600 qualify-pi-upstream.py "$STAGE/mcp_upstream.py"

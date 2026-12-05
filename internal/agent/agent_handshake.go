@@ -90,6 +90,12 @@ func (rn *Runner) buildHandshake(nonce []byte, origin, version string) (intentRa
 		"access_mode": rn.Cfg.AccessMode,
 		"ready":       rn.leaseIntentReady(), "lease_id": rn.resumeLeaseID(),
 		"ttl_seconds": rn.Cfg.TTLSeconds, "persistent": rn.Cfg.Persistent, "version": protocol.Version,
+		"capabilities": []string{
+			protocol.CapabilityEscapedPathV1,
+			protocol.CapabilityMultiValueHeadersV1,
+			protocol.CapabilityTrailersV1,
+			protocol.CapabilityRequestTrailersV1,
+		},
 	})
 	ts = time.Now().UTC()
 	sig = rn.Key.Sign(nonce, origin, version, ts, string(intentRaw))

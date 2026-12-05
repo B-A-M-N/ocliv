@@ -85,6 +85,11 @@ type Options struct {
 	// and configuration validation. Valid values: "tunnel", "wildcard",
 	// "single-host". Empty means unknown — capabilities advertised conservatively.
 	EdgeMode string
+	// TrustedEdgeUnixOnly restricts trusted-edge header/TLS-offload authority to
+	// connections admitted over the restricted Unix-domain edge listener
+	// (TrustedEdgeConnContext). Arbitrary loopback TCP callers are NOT trusted
+	// when this is true (OCL-R15-001).
+	TrustedEdgeUnixOnly bool
 }
 
 // Logger is a minimal structured logger to avoid import cycles.
@@ -97,17 +102,27 @@ type Logger interface {
 // Session is one live authenticated agent connection (F02: exactly one
 // active generation per lease; older generations accept no new requests).
 type Session struct {
-	LeaseID    string
-	TenantID   string
-	KeyID      string
-	Hostname   string
-	Generation uint64
-	AccessMode string
-	Yamux      *yamux.Session
-	Budget     *limits.LeaseBudget
-	LastSeen   time.Time
-	closed     chan struct{}
-	closeOnce  sync.Once
+	LeaseID      string
+	TenantID     string
+	KeyID        string
+	Hostname     string
+	Generation   uint64
+	AccessMode   string
+	Capabilities map[string]bool
+	Yamux        *yamux.Session
+	Budget       *limits.LeaseBudget
+	LastSeen     time.Time
+	closed       chan struct{}
+	closeOnce    sync.Once
+}
+
+// HasCapability reports whether this live publisher session negotiated the
+// named protocol capability (OCL-R13-004).
+func (s *Session) HasCapability(cap string) bool {
+	if s == nil || len(s.Capabilities) == 0 {
+		return false
+	}
+	return s.Capabilities[cap]
 }
 
 func (s *Session) close() {
@@ -230,24 +245,38 @@ type Server struct {
 	releaseTrustMode         string
 	releaseKeyID             string
 	edgeMode                 string
+	trustedEdgeUnixOnly      bool
 	visitors                 visitorAccess // HMAC key + verifier for visitor sessions
 	log                      Logger
 
-	registry     sessionRegistry // live sessions + expiry timers (relay_sessions.go only)
-	nonces       nonceCache      // challenge/handshake replay cache (relay_nonce.go only)
-	throttle     *limits.Throttle
-	preAuth      *limits.Throttle // G07: per-IP cap on pre-auth endpoints
-	mcpAdmission *limits.Throttle // P1-10: per-(source,lease) cap on MCP-profile forwarding
-	budgets      *limits.Registry
-	globalBudget *limits.GlobalBudget
-	mux          *http.ServeMux
-	authz        *authzManager // managed-route authorization (relay_authz.go only)
+	registry sessionRegistry // live sessions + expiry timers (relay_sessions.go only)
+	nonces   nonceCache      // challenge/handshake replay cache (relay_nonce.go only)
+	streams  streamRegistry  // active managed-OAuth streams for revocation cancellation (SEC-005)
+	// agentLastUsedTouch throttles agent credential last_used_at writes
+	// (OCL-AGENT-010): at most one SQLite write per credential per interval.
+	agentLastUsedMu    sync.Mutex
+	agentLastUsedTouch map[string]time.Time
+	throttle           *limits.Throttle
+	preAuth            *limits.Throttle // G07: per-IP cap on pre-auth endpoints
+	consentPoll        *limits.Throttle // dedicated read-poll cap for /oauth/consent/status (60/min)
+	mcpAdmission       *limits.Throttle // P1-10: per-(source,lease) cap on MCP-profile forwarding
+	budgets            *limits.Registry
+	globalBudget       *limits.GlobalBudget
+	mux                *http.ServeMux
+	authz              *authzManager // managed-route authorization (relay_authz.go only)
 	// dispatchHold is a test-only barrier run between the dispatch-time
 	// session recheck and the request-head write (P2-1). It lets a test
 	// deterministically land a replacement in that window to prove the
 	// stale session cannot forward. Nil in production; like the agent's
 	// HandshakeTransport hook, it changes no production path.
 	dispatchHold func()
+	// streamRegisterHold is a test-only barrier run immediately BEFORE
+	// stream registration and the post-registration revocation recheck
+	// (OCL-R29-002). It lets a test deterministically revoke authority in
+	// the admission-to-registration window on the SAME admitted request
+	// and prove the post-registration revalidation denies it. Nil in
+	// production; like dispatchHold it changes no production path.
+	streamRegisterHold func()
 	// routeCreateHold is a test-only barrier between the route-create
 	// ACTIVE pre-check and the conditional INSERT (audit P1). It lets
 	// a test revoke the lease in that window to prove the atomic
@@ -293,12 +322,16 @@ func New(o Options) (*Server, error) {
 		releaseManifestSig:       append([]byte(nil), o.ReleaseManifestSig...),
 		releaseArtifactDir:       o.ReleaseArtifactDir,
 		edgeMode:                 strings.ToLower(strings.TrimSpace(o.EdgeMode)),
+		trustedEdgeUnixOnly:      o.TrustedEdgeUnixOnly,
 		visitors:                 newVisitorAccess(o.ServerKey),
 		log:                      o.Logger,
 		registry:                 newSessionRegistry(),
 		nonces:                   newNonceCache(),
+		streams:                  newStreamRegistry(),
+		agentLastUsedTouch:       map[string]time.Time{},
 		throttle:                 limits.NewThrottle(limits.MaxBurstReg, time.Minute),
 		preAuth:                  limits.NewThrottle(limits.PreAuthBurst, time.Minute),
+		consentPoll:              limits.NewThrottle(60, time.Minute),
 		mcpAdmission:             limits.NewThrottle(limits.MCPAdmissionBurst, time.Minute),
 		budgets:                  limits.NewRegistry(),
 		globalBudget: limits.NewGlobalBudget(
@@ -536,6 +569,9 @@ func verifyFileDigestNoFollow(dir, name, expectedSHA string) error {
 // terminates TLS and forwards here over loopback/Unix socket (B03).
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.trustedEdgeUnixOnly {
+			r = r.WithContext(withTrustedEdgeUnixOnly(r.Context()))
+		}
 		// CONNECT is never tunneled (D11, AS-072). Reject it ahead of
 		// the mux so path cleaning cannot turn it into a 301 (V6).
 		if r.Method == http.MethodConnect {

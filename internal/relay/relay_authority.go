@@ -74,6 +74,18 @@ func (s *Server) authorizeHost(w http.ResponseWriter, r *http.Request) bool {
 		if _, _, ok := parseMCPRouteAppendedASMetadataPath(r.URL.EscapedPath()); ok {
 			return true
 		}
+		if _, _, ok := parseMCPRouteEnrollmentPath(r.URL.EscapedPath()); ok {
+			return true
+		}
+		if _, _, ok := parseMCPRouteEnrollmentPRMPath(r.URL.EscapedPath()); ok {
+			return true
+		}
+		if _, _, ok := parseMCPRouteEnrollmentASMetadataPath(r.URL.EscapedPath()); ok {
+			return true
+		}
+		if _, _, _, ok := parseMCPRouteEnrollmentOAuthPath(r.URL.EscapedPath()); ok {
+			return true
+		}
 		if r.URL.EscapedPath() == "/.well-known/google-connected-apps" {
 			return true
 		}

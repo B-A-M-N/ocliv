@@ -303,7 +303,19 @@ type OIDCClient struct {
 	AllowLoopbackForTest bool // test-only opt-in for httptest.NewTLSServer; never set in production
 }
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+var blockedOIDCPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmark testing
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / future use
+	netip.MustParsePrefix("255.255.255.255/32"),
+	netip.MustParsePrefix("100::/64"),      // RFC 6666 discard-only
+	netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 documentation
+}
 
 func isBlockedOIDCEgressIP(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
@@ -313,8 +325,13 @@ func isBlockedOIDCEgressIP(ip net.IP) bool {
 	addr = addr.Unmap()
 	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
-		cgnatPrefix.Contains(addr) {
+		!addr.IsGlobalUnicast() {
 		return true
+	}
+	for _, pfx := range blockedOIDCPrefixes {
+		if pfx.Contains(addr) {
+			return true
+		}
 	}
 	return false
 }
@@ -345,26 +362,24 @@ func safeOIDCDialContext(base *net.Dialer, allowLoopback bool) func(ctx context.
 func (c *OIDCClient) httpClient() *http.Client {
 	allowLoopback := c != nil && c.AllowLoopbackForTest
 	dialer := &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
-	if c != nil && c.HTTPClient != nil {
-		cp := *c.HTTPClient
-		cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-			return fmt.Errorf("authz: redirects blocked during OIDC provider exchange")
-		}
-		if tr, ok := cp.Transport.(*http.Transport); ok && tr != nil {
-			trCopy := tr.Clone()
-			trCopy.DialContext = safeOIDCDialContext(dialer, allowLoopback)
-			cp.Transport = trCopy
-		} else if cp.Transport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.DialContext = safeOIDCDialContext(dialer, allowLoopback)
-			cp.Transport = tr
-		}
-		return &cp
-	}
+	// Always construct a clean Transport with Proxy: nil so environment proxy
+	// variables (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) cannot bypass direct-dial
+	// DNS/IP egress enforcement (SEC-006 / OCL-AUD-004). Custom non-*http.Transport
+	// RoundTrippers cannot bypass the egress policy either.
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
 	tr.DialContext = safeOIDCDialContext(dialer, allowLoopback)
+	timeout := 10 * time.Second
+	if c != nil && c.HTTPClient != nil {
+		if c.HTTPClient.Timeout > 0 {
+			timeout = c.HTTPClient.Timeout
+		}
+		if customTr, ok := c.HTTPClient.Transport.(*http.Transport); ok && customTr != nil && customTr.TLSClientConfig != nil {
+			tr.TLSClientConfig = customTr.TLSClientConfig.Clone()
+		}
+	}
 	return &http.Client{
-		Timeout:   10 * time.Second,
+		Timeout:   timeout,
 		Transport: tr,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return fmt.Errorf("authz: redirects blocked during OIDC provider exchange")

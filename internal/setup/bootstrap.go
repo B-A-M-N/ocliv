@@ -39,6 +39,11 @@ var DefaultCleanHostArtifacts = struct {
 // does not have it until bootstrap creates it.
 const RelayUser = "ocliv"
 
+// EdgeAccessGroup is the dedicated supplementary group for Caddy -> relay
+// trusted-edge Unix socket access, keeping Caddy isolated from the relay's
+// private application group and data directory (OCL-R16-003).
+const EdgeAccessGroup = "ocliv-edge"
+
 // ManagedMarker tags files ocliv setup owns. An existing destination
 // without the marker is treated as unrelated (possibly another
 // application's config) and is never overwritten automatically.
@@ -166,6 +171,69 @@ var serviceUserAdd = func(name, home string) error {
 	return runCmd("useradd", "--system", "--home-dir", home, "--no-create-home", "--shell", "/usr/sbin/nologin", name)
 }
 
+var addUserToGroup = func(userName, groupName string) error {
+	return runCmd("usermod", "-aG", groupName, userName)
+}
+
+var groupExists = func(groupName string) bool {
+	return runCmd("getent", "group", groupName) == nil
+}
+
+var groupAdd = func(groupName string) error {
+	return runCmd("groupadd", "--system", groupName)
+}
+
+var removeUserFromGroup = func(userName, groupName string) error {
+	return runCmd("gpasswd", "-d", userName, groupName)
+}
+
+var userInGroup = func(userName, groupName string) bool {
+	out, err := exec.Command("id", "-nG", userName).Output()
+	if err != nil {
+		return false
+	}
+	for _, g := range strings.Fields(string(out)) {
+		if g == groupName {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureCaddyEdgeGroupAccess creates the dedicated EdgeAccessGroup (ocliv-edge)
+// and adds both caddy and ocliv to it so Caddy can connect to the restricted
+// 0660 trusted-edge Unix socket without gaining membership in the relay's
+// private application group (OCL-R15-001, OCL-R16-003, OCL-R17-001). During
+// migration from older installs, it also removes any legacy membership of
+// caddy in the broader ocliv group. Returns whether any group membership
+// change occurred (requiring a Caddy process restart).
+func EnsureCaddyEdgeGroupAccess() (bool, error) {
+	if !serviceUserExists("caddy") {
+		return false, nil
+	}
+	if !groupExists(EdgeAccessGroup) {
+		if err := groupAdd(EdgeAccessGroup); err != nil {
+			return false, fmt.Errorf("create edge access group %s: %w", EdgeAccessGroup, err)
+		}
+	}
+	if err := addUserToGroup("caddy", EdgeAccessGroup); err != nil {
+		return false, fmt.Errorf("add caddy to %s: %w", EdgeAccessGroup, err)
+	}
+	if serviceUserExists(RelayUser) {
+		if err := addUserToGroup(RelayUser, EdgeAccessGroup); err != nil {
+			return false, fmt.Errorf("add %s to %s: %w", RelayUser, EdgeAccessGroup, err)
+		}
+	}
+	// OCL-R17-001: Remove legacy broad membership of caddy in the relay's
+	// private application group (ocliv) if present.
+	if userInGroup("caddy", RelayUser) {
+		if err := removeUserFromGroup("caddy", RelayUser); err != nil {
+			return false, fmt.Errorf("remove legacy broad group %s from caddy: %w", RelayUser, err)
+		}
+	}
+	return true, nil
+}
+
 // lookupRelayUser and chownPath are indirection points for the data
 // directory step: tests resolve a fake account instead of a real one,
 // and never chown anything.
@@ -202,11 +270,14 @@ type BootstrapEnv struct {
 	AsRoot            bool
 	CaddyPresent      bool
 	DNSProvider       string // non-empty for wildcard DNS-01 edge; ensures Caddy includes the DNS module
+	DNS01EnvName      string // ACME DNS-01 environment variable name (e.g. CLOUDFLARE_API_TOKEN)
+	DNS01TokenFile    string // protected 0600 credential file reference for ACME DNS-01 (OCL-R14-013)
 	CaddyHasDNSModule bool   // true when CaddyPresent includes dns.providers.<DNSProvider>
 	Path              Path
 	Hostname          string
 	DeployDir         string
 	DataDir           string
+	EdgeSocket        string // optional restricted Unix socket path (e.g. /run/ocliv/edge.sock)
 }
 
 // PlanBootstrap returns the edge-provisioning steps for a viable path,
@@ -260,6 +331,13 @@ func PlanBootstrap(env BootstrapEnv) (steps []Step, blockReason string) {
 		mk("create service account",
 			fmt.Sprintf("id %s || useradd --system --home-dir %s --no-create-home --shell /usr/sbin/nologin %s",
 				RelayUser, dataDir, RelayUser)),
+	)
+	if strings.TrimSpace(env.EdgeSocket) != "" {
+		steps = append(steps, mk("configure Caddy edge socket access",
+			fmt.Sprintf("getent group %s >/dev/null 2>&1 || groupadd --system %s && (id caddy >/dev/null 2>&1 && usermod -aG %s caddy || true) && usermod -aG %s %s",
+				EdgeAccessGroup, EdgeAccessGroup, EdgeAccessGroup, EdgeAccessGroup, RelayUser)))
+	}
+	steps = append(steps,
 		mk("install binary",
 			fmt.Sprintf("install -o root -g root -m 0755 $(command -v ocliv) %s", binDst)),
 		mk("install launcher",
@@ -273,13 +351,31 @@ func PlanBootstrap(env BootstrapEnv) (steps []Step, blockReason string) {
 		mk("install Caddyfile",
 			fmt.Sprintf("cp %s %s && caddy validate --config %s --adapter caddyfile",
 				filepath.Join(env.DeployDir, "Caddyfile"), caddyDst, caddyDst)),
-		mk("activate and reload Caddy",
-			"systemctl enable --now caddy && systemctl reload caddy"),
+	)
+	if env.DNSProvider != "" && strings.TrimSpace(env.DNS01TokenFile) != "" {
+		envVar := strings.TrimSpace(env.DNS01EnvName)
+		if envVar == "" {
+			envVar = strings.ToUpper(env.DNSProvider) + "_API_TOKEN"
+		}
+		steps = append(steps, mk("install Caddy DNS-01 credential",
+			fmt.Sprintf("install -m 0600 %s %s && systemctl daemon-reload (sets %s via systemd drop-in %s)",
+				env.DNS01TokenFile, DefaultCaddyDNS01EnvPath, envVar, DefaultCaddyDNS01DropInPath)))
+	}
+	// OCL-R17-005 / OCL-R19-012: Always install the relay unit and start the
+	// relay BEFORE activating Caddy so every topology follows the single
+	// monotonic checkpoint order (SYSTEM_INSTALLED -> RELAY_READY -> EDGE_READY)
+	// and Unix-edge sockets are bound before Caddy activates.
+	caddyCmd := "systemctl enable --now caddy && systemctl reload caddy"
+	if strings.TrimSpace(env.EdgeSocket) != "" {
+		caddyCmd = "systemctl enable --now caddy && systemctl restart caddy"
+	}
+	steps = append(steps,
 		mk("install systemd unit",
 			fmt.Sprintf("cp %s %s && systemctl daemon-reload",
 				filepath.Join(env.DeployDir, "ocliv-relay.service"), unitDst)),
 		mk("enable and start relay",
 			"systemctl enable --now ocliv-relay && systemctl is-active ocliv-relay"),
+		mk("activate and reload Caddy", caddyCmd),
 	)
 	// Publisher enrollment is intentionally not part of relay setup.
 	// The relay hosts the tunneling service; publishers are separate machines
@@ -712,6 +808,17 @@ func installManagedFileMode(dst string, candidate []byte, perm os.FileMode, vali
 	return nil
 }
 
+// ExpectedInstalledArtifactContent applies the canonical managed-file
+// transformation used by InstallEnvTo/InstallCaddyfile/InstallUnit so
+// checkpoint verification can compare expected vs observed installed digests
+// before admitting SYSTEM_INSTALLED (OCL-R20-008).
+func ExpectedInstalledArtifactContent(name string, rendered []byte) []byte {
+	if name == "relay.env" && !strings.HasPrefix(string(rendered), ManagedMarker) {
+		return append([]byte(ManagedMarker+" (relay environment)\n"), rendered...)
+	}
+	return rendered
+}
+
 // InstallEnvTo installs the rendered relay environment at dst: the
 // directory is 0700, the file is 0600 (root-owned), and the managed
 // marker is prepended so a re-run cannot clobber an unrelated
@@ -731,7 +838,7 @@ func InstallEnvTo(deployDir, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return fmt.Errorf("creating %s: %w", filepath.Dir(dst), err)
 	}
-	content := append([]byte(ManagedMarker+" (relay environment)\n"), raw...)
+	content := ExpectedInstalledArtifactContent("relay.env", raw)
 	return installManagedFileMode(dst, content, 0o600, nil)
 }
 
@@ -813,12 +920,31 @@ func CleanInstallBackup(dst string) {
 	_ = os.Remove(newFileSentinel(dst))
 }
 
-// StartRelay enables and starts the relay, then reports the active
-// state. Deeper liveness stays with relay doctor and the external
-// verification step.
+// StartRelay enables and starts the relay on a clean host, then reports the
+// active state.
 func StartRelay() error {
-	if err := runCmd("systemctl", "enable", "--now", "ocliv-relay"); err != nil {
+	return TransitionRelay(false)
+}
+
+// TransitionRelay performs the explicit clean-install or existing-installation
+// relay transition (OCL-R16-014): an already-active relay is restarted after
+// daemon-reload so it actually loads the new executable, environment, and
+// restricted Unix edge listener rather than silently keeping the old process.
+func TransitionRelay(wasActive bool) error {
+	if err := runDaemonReload(); err != nil {
 		return err
+	}
+	if wasActive {
+		if err := runCmd("systemctl", "enable", "ocliv-relay"); err != nil {
+			return err
+		}
+		if err := runCmd("systemctl", "restart", "ocliv-relay"); err != nil {
+			return err
+		}
+	} else {
+		if err := runCmd("systemctl", "enable", "--now", "ocliv-relay"); err != nil {
+			return err
+		}
 	}
 	return runCmd("systemctl", "is-active", "ocliv-relay")
 }

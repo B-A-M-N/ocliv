@@ -5,11 +5,13 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
-	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -74,6 +76,21 @@ type Server struct {
 	// AutoApproveRedirectHosts is DEPRECATED: use route-scoped ClientTrustPolicy
 	// paired with federated VisitorAuthPolicy instead.
 	AutoApproveRedirectHosts []string
+	// OnTokenRevoked is an optional callback invoked after a specific token jti
+	// is durably revoked via RFC 7009 so active long-lived streams bound to
+	// that token can be terminated immediately (SEC-005).
+	OnTokenRevoked func(tenant, routeID, jti string)
+	// AllowManagementRead permits issuing `ocliv:read` on this route's OAuth
+	// authorization server. Ordinary MCP publications keep this false.
+	AllowManagementRead bool
+	// AllowManagementWrite permits issuing `ocliv:write` on explicitly
+	// designated management publications. Ordinary MCP publications MUST keep
+	// this false so generic tool routes can never mint management write tokens.
+	AllowManagementWrite bool
+	// EnrollmentCap, when non-empty, binds this Server instance to a single
+	// connection alias (/e/<cap>) whose RouteURL and IssuerURL are the stable
+	// ConnectionIdentity resource and issuer (OCL-ENR-001).
+	EnrollmentCap string
 }
 
 // NewServer builds a route-scoped authorization server.
@@ -127,6 +144,74 @@ type consentPageData struct {
 	ConsentURL      string
 	ConsentStatus   string
 	ConsentComplete string
+	ExpiresAtUnix   int64
+}
+
+// cspFormActionOrigin derives a single, strictly validated CSP source
+// expression (`scheme://host[:port]`) from a validated OAuth redirect_uri.
+// Never concatenates raw redirect_uri input into Content-Security-Policy and
+// fails closed (returning "", false) on any non-canonical host, port, or
+// CSP-significant character.
+func cspFormActionOrigin(redirectURI string) (string, bool) {
+	if err := ValidateRedirectURI(redirectURI, []string{redirectURI}); err != nil {
+		return "", false
+	}
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", false
+	}
+	rawHost := u.Hostname()
+	if rawHost == "" {
+		return "", false
+	}
+	var host string
+	if addr, err := netip.ParseAddr(rawHost); err == nil {
+		if addr.Is6() {
+			host = "[" + addr.String() + "]"
+		} else {
+			host = addr.String()
+		}
+	} else {
+		host = strings.ToLower(rawHost)
+		if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") ||
+			strings.HasPrefix(host, "-") || strings.HasSuffix(host, "-") ||
+			strings.Contains(host, "..") {
+			return "", false
+		}
+		for i := 0; i < len(host); i++ {
+			c := host[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+				return "", false
+			}
+		}
+	}
+	portSuffix := ""
+	if rawPort := u.Port(); rawPort != "" {
+		for i := 0; i < len(rawPort); i++ {
+			if rawPort[i] < '0' || rawPort[i] > '9' {
+				return "", false
+			}
+		}
+		p, err := strconv.Atoi(rawPort)
+		if err != nil || p < 1 || p > 65535 {
+			return "", false
+		}
+		if !((scheme == "https" && p == 443) || (scheme == "http" && p == 80)) {
+			portSuffix = ":" + strconv.Itoa(p)
+		}
+	}
+	origin := scheme + "://" + host + portSuffix
+	for i := 0; i < len(origin); i++ {
+		c := origin[i]
+		if c <= 0x20 || c >= 0x7f || c == ';' || c == ',' || c == '\'' || c == '"' || c == '*' {
+			return "", false
+		}
+	}
+	return origin, true
 }
 
 // renderConsent writes the native Ocliv operator authorization screen.
@@ -135,11 +220,15 @@ type consentPageData struct {
 // the page polls for the operator's decision and completes the OAuth redirect
 // automatically. Manual pairing-secret entry remains available as a fallback.
 func (s *Server) renderConsent(w http.ResponseWriter, d consentPageData) {
+	formAction := "'self'"
+	if origin, ok := cspFormActionOrigin(d.RedirectURI); ok {
+		formAction = "'self' " + origin
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action "+formAction+"; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.WriteHeader(http.StatusOK)
 	_ = consentPageTemplate.Execute(w, d)
 }
@@ -168,259 +257,106 @@ var consentPageTemplate = template.Must(template.New("consent").Parse(`<!DOCTYPE
 <form id="complete-form" method="post" action="{{.ConsentComplete}}" style="display:none">
 <input type="hidden" name="challenge" value="{{.Challenge}}">
 </form>
+<p><button type="button" id="check-status-btn">Check approval status</button></p>
+<noscript>
+<form method="post" action="{{.ConsentComplete}}">
+<input type="hidden" name="challenge" value="{{.Challenge}}">
+<button type="submit">Continue after operator approval</button>
+</form>
+</noscript>
 <script>
 (function() {
   var statusURL = {{.ConsentStatus}} + "?challenge=" + encodeURIComponent({{.Challenge}});
   var statusEl = document.getElementById("tx-status");
-  var polls = 0, failures = 0, maxPolls = 300, maxFailures = 5;
-  var timer = setInterval(function() {
-    polls++;
-    if (polls > maxPolls) {
-      clearInterval(timer);
-      statusEl.textContent = "Authorization request expired. Retry from your client.";
+  var checkBtn = document.getElementById("check-status-btn");
+  var expiresAtMs = {{.ExpiresAtUnix}} * 1000;
+  var completed = false, stopped = false, inFlight = false;
+  var failures = 0, maxFailures = 8;
+  var baseDelayMs = 2000, currentDelayMs = baseDelayMs;
+  var timer = null;
+
+  function schedule(ms) {
+    if (completed || stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(pollConsent, ms);
+  }
+
+  function submitCompletion(decision) {
+    if (completed) return;
+    completed = true;
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    if (checkBtn) checkBtn.disabled = true;
+    statusEl.textContent = decision === "approved"
+      ? "Approved — redirecting back to client…"
+      : "Denied — returning to client…";
+    document.getElementById("complete-form").submit();
+  }
+
+  function renderTerminal(kind) {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    statusEl.textContent = "Authorization request " + kind + ". Return to your MCP client and retry.";
+  }
+
+  async function pollConsent() {
+    if (completed || stopped || inFlight) return;
+    if (expiresAtMs > 0 && Date.now() >= expiresAtMs) {
+      renderTerminal("expired");
       return;
     }
-    fetch(statusURL, {cache: "no-store", referrerPolicy: "no-referrer"}).then(function(r) {
-      if (!r.ok) { throw new Error("status " + r.status); }
-      return r.json();
-    }).then(function(d) {
-      failures = 0;
-      if (d.status === "approved" || d.status === "denied") {
-        clearInterval(timer);
-        document.getElementById("complete-form").submit();
-      } else if (d.status === "expired" || d.status === "consumed" || d.status === "unknown") {
-        clearInterval(timer);
-        statusEl.textContent = "Authorization request " + d.status + ". Retry from your client.";
+    inFlight = true;
+    try {
+      var r = await fetch(statusURL, {cache: "no-store", credentials: "same-origin", referrerPolicy: "no-referrer"});
+      if (r.status === 429) {
+        currentDelayMs = Math.min(currentDelayMs * 2, 10000);
+        schedule(currentDelayMs);
+        return;
       }
-    }).catch(function() {
+      if (r.status === 404) {
+        renderTerminal("unknown");
+        return;
+      }
+      if (!r.ok) {
+        throw new Error("status " + r.status);
+      }
+      var d = await r.json();
+      failures = 0;
+      currentDelayMs = baseDelayMs;
+      if (d.status === "approved" || d.status === "denied") {
+        submitCompletion(d.status);
+        return;
+      }
+      if (d.status === "expired" || d.status === "consumed" || d.status === "unknown") {
+        renderTerminal(d.status);
+        return;
+      }
+      schedule(currentDelayMs);
+    } catch (e) {
       failures++;
       if (failures >= maxFailures) {
-        clearInterval(timer);
-        statusEl.textContent = "Stopped polling after repeated connection errors. Reload or retry from your client.";
+        stopped = true;
+        statusEl.textContent = "Paused polling after repeated connection errors. Click 'Check approval status' or retry from your client.";
+        return;
       }
+      schedule(Math.min(baseDelayMs * failures, 10000));
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  if (checkBtn) {
+    checkBtn.addEventListener("click", function() {
+      if (completed) return;
+      stopped = false;
+      failures = 0;
+      currentDelayMs = baseDelayMs;
+      pollConsent();
     });
-  }, 2000);
+  }
+  schedule(baseDelayMs);
 })();
 </script></body></html>`))
-
-// ProtectedResourceMetadata implements RFC 9728 for the route.
-func (s *Server) ProtectedResourceMetadata() map[string]any {
-	return map[string]any{
-		"resource":                 s.RouteURL,
-		"authorization_servers":    []string{s.IssuerURL},
-		"bearer_methods_supported": []string{"header"},
-	}
-}
-
-// AuthorizationServerMetadata implements RFC 8414 for the route.
-func (s *Server) AuthorizationServerMetadata() map[string]any {
-	base := s.IssuerURL
-	return map[string]any{
-		"issuer":                                         base,
-		"authorization_endpoint":                         base + "/authorize",
-		"token_endpoint":                                 base + "/token",
-		"registration_endpoint":                          base + "/register",
-		"revocation_endpoint":                            base + "/revoke",
-		"jwks_uri":                                       base + "/jwks",
-		"response_types_supported":                       []string{"code"},
-		"response_modes_supported":                       []string{"query"},
-		"grant_types_supported":                          []string{"authorization_code", "refresh_token"},
-		"code_challenge_methods_supported":               []string{"S256"},
-		"scopes_supported":                               []string{"mcp:tools", "offline_access"},
-		"token_endpoint_auth_methods_supported":          []string{"none", "client_secret_basic", "client_secret_post"},
-		"revocation_endpoint_auth_methods_supported":     []string{"none"},
-		"resource_indicators_supported":                  true,
-		"authorization_response_iss_parameter_supported": true,
-	}
-}
-
-// ServeJWKS renders the route's key set.
-func (s *Server) ServeJWKS(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	body, err := s.Issuer.JWKSJSON()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
-}
-
-// registerReq is the RFC 7591 dynamic client registration request. Every
-// client-supplied field is untrusted.
-type registerReq struct {
-	ClientName              string   `json:"client_name"`
-	RedirectURIs            []string `json:"redirect_uris"`
-	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
-	Scope                   string   `json:"scope"`
-	LogoURI                 string   `json:"logo_uri"`
-	ClientURI               string   `json:"client_uri"`
-	SoftwareID              string   `json:"software_id"`
-	// ApplicationType is the RFC 8251 "native"/"web" marker MCP clients
-	// are expected to send. A "web" client must not use a loopback
-	// redirect: the loopback exception exists for native applications
-	// only, and an absent value is treated as unspecified (older
-	// clients send nothing).
-	ApplicationType string `json:"application_type"`
-}
-
-// ServeRegister implements RFC 7591 dynamic client registration. It creates a
-// client with NO access: the client must still be approved by an operator for
-// a specific route.
-func (s *Server) ServeRegister(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	// Bounded input: reject the whole request when the body exceeds the cap
-	// (a valid JSON prefix followed by excess bytes is NOT accepted), and
-	// require exactly one JSON value.
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRegisterBody))
-	if err != nil {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
-			"error":             "invalid_client_metadata",
-			"error_description": "registration body too large",
-		})
-		return
-	}
-	var req registerReq
-	dec := json.NewDecoder(strings.NewReader(string(body)))
-	if err := dec.Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error":             "invalid_client_metadata",
-			"error_description": "malformed registration body",
-		})
-		return
-	}
-	// Exactly one JSON value: the body must contain one complete JSON
-	// document and nothing else. The second decode must report a clean
-	// end-of-input; ANY other outcome — a second value OR malformed
-	// trailing bytes (a syntax error) — is refused. Pre-fix only a second
-	// VALID value was rejected, so "object + garbage" was accepted.
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error":             "invalid_client_metadata",
-			"error_description": "registration body must contain exactly one JSON value",
-		})
-		return
-	}
-	// Individually bounded metadata fields.
-	if len(req.ClientName) > MaxClientName {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
-			"error":             "invalid_client_metadata",
-			"error_description": "client_name too long",
-		})
-		return
-	}
-	if len(req.RedirectURIs) > MaxClientURIs {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
-			"error":             "invalid_client_metadata",
-			"error_description": "too many redirect_uris",
-		})
-		return
-	}
-	for _, uri := range req.RedirectURIs {
-		if len(uri) > MaxRedirectURILength {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
-				"error":             "invalid_client_metadata",
-				"error_description": "redirect_uri too long",
-			})
-			return
-		}
-	}
-	if len(req.RedirectURIs) == 0 {
-		http.Error(w, "redirect_uris is required", http.StatusBadRequest)
-		return
-	}
-	for _, uri := range req.RedirectURIs {
-		if err := ValidateRedirectURI(uri, req.RedirectURIs); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri", "error_description": err.Error()})
-			return
-		}
-	}
-	// A "web" application type with a loopback redirect is the exact
-	// shape RFC 8251 / the MCP authorization guidance tells the AS to
-	// refuse: the loopback http exception exists for native clients,
-	// which prove nothing about their channel. Absent or "native" is
-	// accepted (older MCP clients omit the field entirely).
-	if strings.EqualFold(req.ApplicationType, "web") {
-		for _, uri := range req.RedirectURIs {
-			if u, perr := url.Parse(uri); perr == nil && isCanonicalLoopbackHost(u.Hostname()) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{
-					"error":             "invalid_redirect_uri",
-					"error_description": "a web client may not use a loopback redirect",
-				})
-				return
-			}
-		}
-	}
-	// SSRF hardening: the relay never fetches client-supplied URLs. The
-	// metadata is stored for display/audit only.
-
-	// Bounded registration: public DCR writes durable rows, so a route
-	// may hold at most MaxClientsPerRoute clients. The atomic store step
-	// evicts the oldest unrevoked registration with no grant when needed;
-	// granted identities and revoked ID reservations remain durable. Old
-	// abandoned registrations are also reclaimed on the maintenance
-	// interval, so a flood cannot grow the table without bound.
-	id, err := MintClientID()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	client := Client{
-		ID:           id,
-		Name:         req.ClientName,
-		RedirectURIs: append([]string(nil), req.RedirectURIs...),
-		CreatedAt:    time.Now(),
-		Tenant:       s.tenant(),
-		Route:        s.RouteID,
-	}
-	// OCL-005 & OCL-007: Dynamic client registration NEVER creates an active
-	// grant. Unauthenticated registrations remain pending until resource-owner
-	// authentication (federated OIDC or explicit operator approval) succeeds,
-	// so registration floods are bounded and cleanly evictable by LRU/pruning.
-	if err := s.Store.TryRegisterClientWithPendingGrant(client, s.tenant(), s.RouteID); err != nil {
-		if err != ErrClientQuota {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata", "error_description": err.Error()})
-			return
-		}
-		if _, perr := s.Store.PruneAbandonedClients(time.Now()); perr != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		if err := s.Store.TryRegisterClientWithPendingGrant(client, s.tenant(), s.RouteID); err != nil {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{
-				"error":             "invalid_client_metadata",
-				"error_description": "registration quota for this route is exhausted",
-			})
-			return
-		}
-	}
-	isSynth := IsSyntheticProbeRequest(r)
-	_ = s.Store.RecordHostObservation(HostObservation{
-		TenantID:       s.tenant(),
-		RouteID:        s.RouteID,
-		CanonicalURL:   s.RouteURL,
-		ClientID:       id,
-		ClientKind:     ClassifyClientKind(client.RedirectURIs, isSynth),
-		Stage:          StageClientRegistered,
-		ResultCategory: "ok",
-		IsSynthetic:    isSynth,
-		ObservedAt:     time.Now().UTC(),
-	})
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"client_id":                  id,
-		"client_name":                req.ClientName,
-		"redirect_uris":              req.RedirectURIs,
-		"token_endpoint_auth_method": "none",
-	})
-}
 
 // scopedClient returns the client only when its registration belongs to
 // this authorization server's tenant + route. Legacy rows with no stored
@@ -444,6 +380,15 @@ func (s *Server) scopedClient(id string) (*Client, error) {
 			return nil, fmt.Errorf("authz: client %q is registered for tenant %q route %q, not tenant %q route %q",
 				id, client.Tenant, client.Route, s.tenant(), s.RouteID)
 		}
+	}
+	// Exhaustive client-mode gate (OCL-R28-010): agent-mode identities are
+	// machine credentials with no redirect URIs and never participate in
+	// interactive OAuth authorization, code exchange, or refresh until an
+	// explicitly supported machine-auth mechanism exists.
+	switch client.ClientMode {
+	case "public", "confidential":
+	default:
+		return nil, fmt.Errorf("%w: client %q mode %q is not eligible for OAuth grants", ErrUnsupportedCredentialMode, id, client.ClientMode)
 	}
 	return client, nil
 }
@@ -477,53 +422,31 @@ func exactOperatorApprovedBinding(grant *Grant, client *Client, tenant, routeID,
 
 // validateGrantPolicyLive re-checks live grant status AND provenance policy
 // invariants (active trust policy and authoritative federated visitor policy)
-// on every request, code redemption, and refresh rotation (OCL-005, OCL-006).
+// by loading a snapshot and delegating to the single shared pure evaluator
+// evaluateGrantPolicySnapshot (OCL-005, OCL-006, OCL-R9-010).
 func validateGrantPolicyLive(store Store, grant *Grant, tenant, routeID string) error {
 	if grant == nil || grant.Status != GrantActive {
-		return fmt.Errorf("authz: client is not approved for this route")
+		return fmt.Errorf("%w: client is not approved for this route", ErrInvalidGrant)
 	}
 	vp, vperr := store.GetVisitorAuthPolicy(tenant, routeID)
 	if vperr != nil {
 		return fmt.Errorf("authz: verify visitor auth policy: %w", vperr)
 	}
-	// Make the route's federated authentication policy authoritative:
-	// when a federated visitor auth policy is active, ONLY grants established
-	// through federated OIDC for an currently-allowed (issuer, subject) may be
-	// used. Legacy, pairing, direct_operator, and trust_policy-only grants fail
-	// closed immediately.
-	if vp.IsActiveFederated() {
-		if grant.Provenance.Method != GrantMethodFederatedOIDC {
-			return fmt.Errorf("%w: non-federated grant (%s) cannot access federated route", ErrFederatedPolicyRequired, grant.Provenance.Method)
-		}
-		if !vp.AllowsSubject(grant.Provenance.OwnerIssuer, grant.Provenance.OwnerSubject) {
-			return fmt.Errorf("authz: federated resource-owner subject is no longer authorized for this route")
-		}
-		if vp.ClientPolicy != "" && grant.Provenance.TrustPolicyID == "" {
-			return fmt.Errorf("authz: federated grant missing required client_policy trust binding")
-		}
-	} else if grant.Provenance.Method == GrantMethodFederatedOIDC {
-		return fmt.Errorf("authz: federated visitor auth policy is no longer active for this route")
-	}
+	var tp *ClientTrustPolicy
 	if grant.Provenance.TrustPolicyID != "" {
 		policies, err := store.ListTrustPolicies(tenant, routeID)
 		if err != nil {
 			return fmt.Errorf("authz: verify trust policy: %w", err)
 		}
-		found := false
-		for _, p := range policies {
-			if p.ID == grant.Provenance.TrustPolicyID && p.Enabled && p.RevokedAt == nil {
-				if vp.IsActiveFederated() && vp.ClientPolicy != "" && vp.ClientPolicy != "custom" && p.Kind != vp.ClientPolicy {
-					continue
-				}
-				found = true
+		for i := range policies {
+			if policies[i].ID == grant.Provenance.TrustPolicyID {
+				p := policies[i]
+				tp = &p
 				break
 			}
 		}
-		if !found {
-			return fmt.Errorf("authz: trust policy %q has been revoked", grant.Provenance.TrustPolicyID)
-		}
 	}
-	return nil
+	return evaluateGrantPolicySnapshot(grant, vp, tp)
 }
 
 // canAutoApproveClient returns true when the relay operator has configured
@@ -590,7 +513,13 @@ func redirectAuthorizationError(w http.ResponseWriter, r *http.Request, redirect
 		params.Set("iss", issuerURL)
 	}
 	u.RawQuery = params.Encode()
-	http.Redirect(w, r, u.String(), http.StatusFound)
+	status := http.StatusFound
+	if r != nil && r.Method == http.MethodPost {
+		// RFC 9700 §4.12: use 303 See Other after POST so the user agent
+		// follows the authorization callback using GET without replaying POST data.
+		status = http.StatusSeeOther
+	}
+	http.Redirect(w, r, u.String(), status)
 }
 
 func (s *Server) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
@@ -629,7 +558,7 @@ func (s *Server) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 		redirectAuthorizationError(w, r, redirectURI, state, "unsupported_response_type", "only response_type=code is supported", s.IssuerURL)
 		return
 	}
-	grantedScope, err := normalizeGrantedScopes(q.Get("scope"))
+	grantedScope, err := s.normalizeGrantedScopes(q.Get("scope"))
 	if err != nil {
 		redirectAuthorizationError(w, r, redirectURI, state, "invalid_scope", err.Error(), s.IssuerURL)
 		return
@@ -675,6 +604,17 @@ func (s *Server) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	if exactOperatorApprovedBinding(grant, client, s.tenant(), s.RouteID, redirectURI) &&
 		(len(s.AutoApproveRedirectHosts) == 0 || s.canAutoApproveClient(client)) {
+		pubPol, polErr := s.effectivePublicationPolicy()
+		if polErr != nil {
+			_ = s.Store.AuditAuthz("client", s.tenant(), s.RouteID, clientID, "authorize", "error", "publication policy unavailable: "+polErr.Error())
+			redirectAuthorizationError(w, r, redirectURI, state, "server_error", "publication authority policy unavailable", s.IssuerURL)
+			return
+		}
+		if err := ValidateScopeAuthority(grantedScope, grant, pubPol); err != nil {
+			_ = s.Store.AuditAuthz("client", s.tenant(), s.RouteID, clientID, "authorize", "denied", "scope exceeds direct grant: "+err.Error())
+			redirectAuthorizationError(w, r, redirectURI, state, "access_denied", "requested scope exceeds client grant authority", s.IssuerURL)
+			return
+		}
 		_ = s.Store.AuditAuthz("client", s.tenant(), s.RouteID, clientID, "authorize", "ok", "direct operator pre-approved grant")
 		s.issueCode(w, r, clientID, redirectURI, challenge, "S256", state, grantedScope)
 		return
@@ -718,21 +658,45 @@ func (s *Server) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	browserProof, err := mintBrowserProof()
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	expiresAt := time.Now().Add(s.consentTTL())
 	if err := s.Store.CreateConsent(Consent{
-		Challenge:     challengeID,
-		ClientID:      clientID,
-		Tenant:        s.tenant(),
-		Route:         s.RouteID,
-		RedirectURI:   redirectURI,
-		CodeChallenge: challenge,
-		State:         state,
-		Resource:      resource[0],
-		Scope:         grantedScope,
-		ExpiresAt:     time.Now().Add(s.consentTTL()),
+		Challenge:        challengeID,
+		ClientID:         clientID,
+		Tenant:           s.tenant(),
+		Route:            s.RouteID,
+		RedirectURI:      redirectURI,
+		CodeChallenge:    challenge,
+		State:            state,
+		Resource:         resource[0],
+		Scope:            grantedScope,
+		BrowserProofHash: HashSecret(browserProof),
+		ExpiresAt:        expiresAt,
 	}); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	// OCL-PAIR-005: Bind completion authority to the originating browser via a
+	// per-challenge short-lived HttpOnly cookie (never exposed to management APIs
+	// and never clobbering concurrent consent tabs in the same browser).
+	cookiePath := "/"
+	if iu, perr := url.Parse(s.IssuerURL); perr == nil && iu.Path != "" {
+		cookiePath = iu.Path
+	}
+	isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") || strings.HasPrefix(s.IssuerURL, "https://")
+	http.SetCookie(w, &http.Cookie{
+		Name:     consentProofCookieName(challengeID),
+		Value:    browserProof,
+		Path:     cookiePath,
+		MaxAge:   int(s.consentTTL().Seconds()),
+		HttpOnly: true,
+		Secure:   isSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
 	s.renderConsent(w, consentPageData{
 		Challenge:       challengeID,
 		ClientID:        clientID,
@@ -746,6 +710,7 @@ func (s *Server) ServeAuthorize(w http.ResponseWriter, r *http.Request) {
 		ConsentURL:      s.consentURL(),
 		ConsentStatus:   s.IssuerURL + "/consent/status",
 		ConsentComplete: s.IssuerURL + "/consent/complete",
+		ExpiresAtUnix:   expiresAt.Unix(),
 	})
 }
 
@@ -765,199 +730,62 @@ func (s *Server) consentTTL() time.Duration {
 	return DefaultConsentTTL
 }
 
-func (s *Server) oidcTxTTL() time.Duration {
-	if s.OIDCTxTTL > 0 {
-		return s.OIDCTxTTL
-	}
-	return DefaultOIDCTxTTL
-}
-
-func (s *Server) oidcClient() *OIDCClient {
-	if s.OIDCClient != nil {
-		return s.OIDCClient
-	}
-	return &OIDCClient{}
-}
-
-func (s *Server) oidcCallbackURL() string {
-	return s.IssuerURL + "/callback"
-}
-
-// startFederatedOIDC enforces client policy eligibility (exact redirect URI
-// match against an active ClientTrustPolicy when configured), creates a
-// single-use transaction-bound OIDC state+nonce+PKCE record, and redirects the
-// resource owner to the configured OIDC provider (OCL-005).
-func (s *Server) startFederatedOIDC(w http.ResponseWriter, r *http.Request, vp *VisitorAuthPolicy, client *Client, redirectURI, codeChallenge, clientState, resource, scope string) {
-	var trustPolicyID string
-	matchedPolicy, merr := s.Store.MatchTrustPolicy(s.tenant(), s.RouteID, client.RedirectURIs)
-	if merr != nil {
-		redirectAuthorizationError(w, r, redirectURI, clientState, "server_error", "trust policy check failed", s.IssuerURL)
-		return
-	}
-	if vp.ClientPolicy != "" {
-		if matchedPolicy == nil {
-			_ = s.Store.AuditAuthz("visitor", s.tenant(), s.RouteID, client.ID, "federated-authorize", "denied", "client redirect does not match required client_policy "+vp.ClientPolicy)
-			redirectAuthorizationError(w, r, redirectURI, clientState, "access_denied", "client does not satisfy route client_policy", s.IssuerURL)
-			return
+// effectivePublicationPolicy loads the route's durable PublicationAuthorityPolicy.
+// Storage failures and corrupt persisted policies ALWAYS fail closed (OCL-R14-004);
+// only an absent policy row falls back to the conservative legacy default.
+func (s *Server) effectivePublicationPolicy() (*PublicationAuthorityPolicy, error) {
+	if s != nil && s.Store != nil {
+		pol, err := s.Store.GetPublicationPolicy(s.tenant(), s.RouteID)
+		if err != nil {
+			return nil, err
 		}
-		if vp.ClientPolicy != "custom" && matchedPolicy.Kind != vp.ClientPolicy {
-			_ = s.Store.AuditAuthz("visitor", s.tenant(), s.RouteID, client.ID, "federated-authorize", "denied", "client_policy kind mismatch")
-			redirectAuthorizationError(w, r, redirectURI, clientState, "access_denied", "client does not satisfy route client_policy", s.IssuerURL)
-			return
+		if pol != nil && pol.Revision > 0 {
+			return pol, nil
 		}
-		trustPolicyID = matchedPolicy.ID
-	} else if matchedPolicy != nil {
-		trustPolicyID = matchedPolicy.ID
 	}
-
-	if n, err := s.Store.CountPendingOIDCTransactions(s.tenant(), s.RouteID); err != nil {
-		redirectAuthorizationError(w, r, redirectURI, clientState, "server_error", "internal error", s.IssuerURL)
-		return
-	} else if n >= MaxPendingOIDCTxPerRoute {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{
-			"error":             "invalid_request",
-			"error_description": "too many pending federated login transactions for this route",
-		})
-		return
+	def := DefaultPublicationAuthorityPolicy("", "")
+	if s != nil {
+		def.TenantID = s.tenant()
+		def.RouteID = s.RouteID
+		if s.AllowManagementRead || s.AllowManagementWrite {
+			def.Purpose = PurposeManagement
+			def.AllowedScopes = append(def.AllowedScopes, "ocliv:read")
+		}
+		if s.AllowManagementWrite {
+			def.AllowedScopes = append(def.AllowedScopes, "ocliv:write")
+		}
 	}
-
-	oidcState, err := mintRandomToken("ost_", 24)
-	if err != nil {
-		redirectAuthorizationError(w, r, redirectURI, clientState, "server_error", "internal error", s.IssuerURL)
-		return
-	}
-	oidcNonce, err := mintRandomToken("onc_", 24)
-	if err != nil {
-		redirectAuthorizationError(w, r, redirectURI, clientState, "server_error", "internal error", s.IssuerURL)
-		return
-	}
-	pkceVerifier, err := mintRandomToken("opk_", 36)
-	if err != nil {
-		redirectAuthorizationError(w, r, redirectURI, clientState, "server_error", "internal error", s.IssuerURL)
-		return
-	}
-	idpAuthURL, err := s.oidcClient().BuildAuthorizeURL(r.Context(), vp.Issuer, vp.ClientID, s.oidcCallbackURL(), oidcState, oidcNonce, pkceVerifier)
-	if err != nil {
-		_ = s.Store.AuditAuthz("visitor", s.tenant(), s.RouteID, client.ID, "federated-authorize", "error", "oidc discovery failed")
-		redirectAuthorizationError(w, r, redirectURI, clientState, "server_error", "identity provider unavailable", s.IssuerURL)
-		return
-	}
-	if err := s.Store.CreateOIDCTransaction(OIDCTransaction{
-		State:          oidcState,
-		Nonce:          oidcNonce,
-		PKCEVerifier:   pkceVerifier,
-		ClientID:       client.ID,
-		Tenant:         s.tenant(),
-		Route:          s.RouteID,
-		RedirectURI:    redirectURI,
-		CodeChallenge:  codeChallenge,
-		ClientState:    clientState,
-		Resource:       resource,
-		Scope:          scope,
-		TrustPolicyID:  trustPolicyID,
-		PolicyRevision: vp.Revision,
-		ExpiresAt:      time.Now().UTC().Add(s.oidcTxTTL()),
-	}); err != nil {
-		redirectAuthorizationError(w, r, redirectURI, clientState, "server_error", "internal error", s.IssuerURL)
-		return
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, idpAuthURL, http.StatusFound)
+	return &def, nil
 }
 
-// ServeOIDCCallback completes federated resource-owner authentication after
-// the upstream OIDC provider redirects back to /r/<route-id>/oauth/callback
-// (OCL-005). It validates state, exchanges the code with PKCE via oauth2,
-// verifies the id_token via go-oidc/v3 (signature, issuer, audience, azp,
-// nonce, expiry), and then atomically validates client, publication, trust
-// policy, visitor policy state & revision, subject allowlist, and revocation
-// inside ONE store transaction before activating the grant.
-func (s *Server) ServeOIDCCallback(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	q := r.URL.Query()
-	oidcState := strings.TrimSpace(q.Get("state"))
-	idpCode := strings.TrimSpace(q.Get("code"))
-	idpErr := strings.TrimSpace(q.Get("error"))
-	if oidcState == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "missing state"})
-		return
-	}
-	tx, err := s.Store.ConsumeOIDCTransaction(oidcState, s.tenant(), s.RouteID)
+func (s *Server) supportedScopes() []string {
+	pol, err := s.effectivePublicationPolicy()
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "invalid or expired federated transaction"})
-		return
+		return nil
 	}
-	if idpErr != "" {
-		_ = s.Store.AuditAuthz("visitor", s.tenant(), s.RouteID, tx.ClientID, "federated-callback", "denied", "idp error "+idpErr)
-		redirectAuthorizationError(w, r, tx.RedirectURI, tx.ClientState, "access_denied", "identity provider denied authentication", s.IssuerURL)
-		return
-	}
-	if idpCode == "" {
-		redirectAuthorizationError(w, r, tx.RedirectURI, tx.ClientState, "access_denied", "missing identity provider authorization code", s.IssuerURL)
-		return
-	}
-	client, cerr := s.scopedClient(tx.ClientID)
-	if cerr != nil || client.RevokedAt != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client", "error_description": "client revoked"})
-		return
-	}
-	if existingGrant, gerr := s.Store.GetGrant(tx.ClientID, s.tenant(), s.RouteID); gerr == nil && existingGrant != nil && existingGrant.Status == GrantRevoked {
-		redirectAuthorizationError(w, r, tx.RedirectURI, tx.ClientState, "access_denied", "client grant revoked", s.IssuerURL)
-		return
-	}
-	vp, vperr := s.Store.GetVisitorAuthPolicy(s.tenant(), s.RouteID)
-	if vperr != nil || !vp.IsActiveFederated() || (tx.PolicyRevision > 0 && vp.Revision != tx.PolicyRevision) {
-		redirectAuthorizationError(w, r, tx.RedirectURI, tx.ClientState, "access_denied", "federated visitor auth policy inactive or changed", s.IssuerURL)
-		return
-	}
-	subject, exErr := s.oidcClient().ExchangeAndVerify(
-		r.Context(), vp.Issuer, vp.ClientID, vp.ClientSecret,
-		idpCode, s.oidcCallbackURL(), tx.PKCEVerifier, tx.Nonce,
-	)
-	if exErr != nil {
-		_ = s.Store.AuditAuthz("visitor", s.tenant(), s.RouteID, tx.ClientID, "federated-callback", "denied", "oidc exchange or verification failed")
-		redirectAuthorizationError(w, r, tx.RedirectURI, tx.ClientState, "access_denied", "identity provider authentication failed", s.IssuerURL)
-		return
-	}
-	// Atomically re-verify client, publication, trust policy, visitor policy
-	// state & revision, allowed issuer/subject, and grant revocation inside
-	// ONE store transaction before activating the grant (eliminates TOCTOU).
-	act := FederatedGrantActivation{
-		ClientID:               tx.ClientID,
-		Tenant:                 s.tenant(),
-		Route:                  s.RouteID,
-		RedirectURI:            tx.RedirectURI,
-		ExpectedPolicyRevision: tx.PolicyRevision,
-		TrustPolicyID:          tx.TrustPolicyID,
-		OwnerIssuer:            vp.Issuer,
-		OwnerSubject:           subject,
-	}
-	if err := s.Store.ApproveFederatedGrantAtomic(act); err != nil {
-		_ = s.Store.AuditAuthz("visitor", s.tenant(), s.RouteID, tx.ClientID, "federated-callback", "denied", "atomic federated grant activation denied")
-		redirectAuthorizationError(w, r, tx.RedirectURI, tx.ClientState, "access_denied", "grant authorization failed", s.IssuerURL)
-		return
-	}
-	_ = s.Store.AuditAuthz("visitor", s.tenant(), s.RouteID, tx.ClientID, "authz-federated-authorize", "ok",
-		"iss="+vp.Issuer+" sub="+subject+" policy="+tx.TrustPolicyID)
-	s.issueCode(w, r, tx.ClientID, tx.RedirectURI, tx.CodeChallenge, "S256", tx.ClientState, tx.Scope)
+	return pol.EffectiveAllowedScopes()
 }
 
-// issueCode mints and returns an authorization code via the redirect URI.
-// The code, state, and the RFC 9207 issuer identifier are added through
-// url.Values so a redirect URI that already carries query parameters keeps
-// them: string concatenation would corrupt it.
-func normalizeGrantedScopes(raw string) (string, error) {
+func (s *Server) normalizeGrantedScopes(raw string) (string, error) {
+	pol, err := s.effectivePublicationPolicy()
+	if err != nil {
+		return "", fmt.Errorf("publication authority policy unavailable: %w", err)
+	}
+	allowed := pol.EffectiveAllowedScopes()
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "mcp:tools offline_access", nil
+		if ok, _ := ScopeSubset([]string{"mcp:tools", "offline_access"}, allowed); ok {
+			return "mcp:tools offline_access", nil
+		}
+		if len(allowed) > 0 {
+			return strings.Join(allowed, " "), nil
+		}
+		return "", fmt.Errorf("no scopes permitted by publication authority policy")
 	}
 	seen := map[string]bool{}
 	var out []string
 	for _, sc := range strings.Fields(raw) {
-		if sc != "mcp:tools" && sc != "offline_access" {
+		if ok, _ := ScopeSubset([]string{sc}, allowed); !ok {
 			return "", fmt.Errorf("unsupported scope %q", sc)
 		}
 		if !seen[sc] {
@@ -966,6 +794,10 @@ func normalizeGrantedScopes(raw string) (string, error) {
 		}
 	}
 	return strings.Join(out, " "), nil
+}
+
+func normalizeGrantedScopes(raw string) (string, error) {
+	return (*Server)(nil).normalizeGrantedScopes(raw)
 }
 
 func hasScope(scopeStr, target string) bool {
@@ -1016,8 +848,15 @@ func (s *Server) issueCode(w http.ResponseWriter, r *http.Request, clientID, red
 		params.Set("iss", s.IssuerURL)
 	}
 	u.RawQuery = params.Encode()
+	status := http.StatusFound
+	if r != nil && r.Method == http.MethodPost {
+		// RFC 9700 §4.12: use 303 See Other after POST so the user agent
+		// follows the authorization callback using GET without replaying the
+		// consent/pairing POST body to the client's callback endpoint.
+		status = http.StatusSeeOther
+	}
 	w.Header().Set("Location", u.String())
-	w.WriteHeader(http.StatusFound)
+	w.WriteHeader(status)
 }
 
 // ServeConsent completes a pending authorization after the operator submits
@@ -1082,6 +921,17 @@ func (s *Server) ServeConsent(w http.ResponseWriter, r *http.Request) {
 			"error_description": "no operator approval for this client"})
 		return
 	}
+	pubPol, polErr := s.effectivePublicationPolicy()
+	if polErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error",
+			"error_description": "publication authority policy unavailable"})
+		return
+	}
+	if err := ValidateScopeAuthority(cons.Scope, grant, pubPol); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "access_denied",
+			"error_description": "requested scope exceeds client grant authority"})
+		return
+	}
 	// The operator's pairing credential. Required: an approved client_id
 	// alone is not consent. It is single-use and expiring: consuming it
 	// burns it, so one credential authorizes exactly one consent
@@ -1141,13 +991,17 @@ func (s *Server) ServeConsentStatus(w http.ResponseWriter, r *http.Request) {
 	} else if status == "" {
 		status = "pending"
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": status})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":     status,
+		"expires_at": cons.ExpiresAt.UTC().Format(time.RFC3339),
+	})
 }
 
 // ServeConsentComplete atomically consumes an operator-decided consent
 // transaction (approved or denied via the Ed25519-signed management channel)
-// and completes the standard OAuth authorization redirect with PKCE + RFC 9207
-// `iss` — POST-only, zero pairing secrets copied (OCL-005 native default).
+// and persists the prepared authorization code in ONE transaction (OCL-PAIR-006),
+// verifying the transaction-bound browser proof cookie (OCL-PAIR-005) and
+// redirecting with HTTP 303 See Other (RFC 9700 §4.12).
 func (s *Server) ServeConsentComplete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1166,36 +1020,77 @@ func (s *Server) ServeConsentComplete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "missing challenge"})
 		return
 	}
-	if vp, vperr := s.Store.GetVisitorAuthPolicy(s.tenant(), s.RouteID); vperr != nil || vp.IsActiveFederated() {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error":             "access_denied",
-			"error_description": "route requires federated visitor authentication",
-		})
+	proofHash := ""
+	cookieName := consentProofCookieName(challenge)
+	if ck, cerr := r.Cookie(cookieName); cerr == nil && strings.TrimSpace(ck.Value) != "" {
+		proofHash = HashSecret(ck.Value)
+	}
+	codeStr, cerr := MintCode()
+	if cerr != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	cons, err := s.Store.ConsumeDecidedConsent(challenge, s.tenant(), s.RouteID)
+	preparedCode := Code{
+		Code:            codeStr,
+		ChallengeMethod: "S256",
+		ExpiresAt:       time.Now().Add(s.codeTTL()),
+	}
+	cons, err := s.Store.CompleteApprovedConsentWithCode(challenge, s.tenant(), s.RouteID, proofHash, preparedCode)
 	if err != nil {
+		if errors.Is(err, ErrFederatedPolicyRequired) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":             "access_denied",
+				"error_description": "route requires federated visitor authentication",
+			})
+			return
+		}
+		if errors.Is(err, ErrBrowserProofMismatch) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":             "access_denied",
+				"error_description": "browser completion proof missing or mismatched",
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": err.Error()})
 		return
 	}
+	cookiePath := "/"
+	if iu, perr := url.Parse(s.IssuerURL); perr == nil && iu.Path != "" {
+		cookiePath = iu.Path
+	}
+	isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") || strings.HasPrefix(s.IssuerURL, "https://")
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    "",
+		Path:     cookiePath,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
 	if cons.Decision == "denied" {
 		_ = s.Store.AuditAuthz("operator", s.tenant(), s.RouteID, cons.ClientID, "consent-complete", "denied", "operator denied transaction")
 		redirectAuthorizationError(w, r, cons.RedirectURI, cons.State, "access_denied", "operator denied authorization request", s.IssuerURL)
 		return
 	}
-	client, cerr := s.scopedClient(cons.ClientID)
-	if cerr != nil || client.RevokedAt != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client", "error_description": "client revoked"})
-		return
-	}
-	grant, gerr := s.Store.GetGrant(cons.ClientID, s.tenant(), s.RouteID)
-	if gerr != nil || validateGrantPolicyLive(s.Store, grant, s.tenant(), s.RouteID) != nil {
-		redirectAuthorizationError(w, r, cons.RedirectURI, cons.State, "access_denied", "client grant is no longer active", s.IssuerURL)
-		return
-	}
 	_ = s.Store.AuditAuthz("operator", s.tenant(), s.RouteID, cons.ClientID, "consent-complete", "ok",
 		"native transaction-bound approval by "+cons.DecidedByKeyID)
-	s.issueCode(w, r, cons.ClientID, cons.RedirectURI, cons.CodeChallenge, "S256", cons.State, cons.Scope)
+	u, perr := url.Parse(cons.RedirectURI)
+	if perr != nil {
+		http.Error(w, "internal_request", http.StatusBadRequest)
+		return
+	}
+	params := u.Query()
+	params.Set("code", codeStr)
+	if cons.State != "" {
+		params.Set("state", cons.State)
+	}
+	if s.IssuerURL != "" {
+		params.Set("iss", s.IssuerURL)
+	}
+	u.RawQuery = params.Encode()
+	w.Header().Set("Location", u.String())
+	w.WriteHeader(http.StatusSeeOther)
 }
 
 // DefaultRefreshTTL bounds a refresh token. It is deliberately short of
@@ -1209,9 +1104,44 @@ var DefaultRefreshTTL = 30 * 24 * time.Hour
 // refresh token is consumed on use, so a replay of an already-rotated
 // token fails closed and the operator's revocation of the client's grant
 // terminates the lineage.
+// hasQueryParam reports whether the URL query string carries any of the named
+// parameters. Confidential OAuth POST parameters must travel in the request
+// body only, never in the URL query string where they leak into logs/referers.
+func hasQueryParam(r *http.Request, names ...string) (string, bool) {
+	q := r.URL.Query()
+	for _, n := range names {
+		if _, ok := q[n]; ok {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+// singlePostParam extracts a single-valued POST form parameter, rejecting
+// duplicate occurrences to prevent parameter-smuggling ambiguity.
+func singlePostParam(r *http.Request, name string) (string, bool) {
+	vals := r.PostForm[name]
+	if len(vals) > 1 {
+		return "", false
+	}
+	if len(vals) == 0 {
+		return "", true
+	}
+	return vals[0], true
+}
+
 func (s *Server) ServeToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if bad, ok := hasQueryParam(r, "grant_type", "code", "code_verifier", "refresh_token", "client_id", "client_secret", "redirect_uri", "resource"); ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":             "invalid_request",
+			"error_description": "parameter " + bad + " must be sent in the POST body, not the URL query",
+		})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, MaxFormBody)
@@ -1219,7 +1149,12 @@ func (s *Server) ServeToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	switch r.Form.Get("grant_type") {
+	grantType, ok := singlePostParam(r, "grant_type")
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "duplicate grant_type parameter"})
+		return
+	}
+	switch grantType {
 	case "authorization_code":
 		s.serveCodeGrant(w, r)
 	case "refresh_token":
@@ -1233,11 +1168,22 @@ func (s *Server) ServeToken(w http.ResponseWriter, r *http.Request) {
 // client's persistent opaque refresh token.
 var DefaultAbsoluteRefreshTTL = 90 * 24 * time.Hour
 
-func extractClientCredentials(r *http.Request) (clientID, clientSecret string) {
-	if id, sec, ok := r.BasicAuth(); ok {
-		return id, sec
+func extractClientCredentials(r *http.Request) (clientID, clientSecret string, err error) {
+	formID, okID := singlePostParam(r, "client_id")
+	formSec, okSec := singlePostParam(r, "client_secret")
+	if !okID || !okSec {
+		return "", "", fmt.Errorf("duplicate client credential parameter")
 	}
-	return r.Form.Get("client_id"), r.Form.Get("client_secret")
+	if basicID, basicSec, ok := r.BasicAuth(); ok {
+		if formSec != "" {
+			return "", "", fmt.Errorf("multiple client authentication methods supplied")
+		}
+		if formID != "" && formID != basicID {
+			return "", "", fmt.Errorf("conflicting client_id between Basic auth and form body")
+		}
+		return basicID, basicSec, nil
+	}
+	return formID, formSec, nil
 }
 
 func authenticateConfidentialClient(client *Client, secret string) bool {
@@ -1256,443 +1202,43 @@ func mintOpaqueRefreshToken() (string, error) {
 	return "rtok_" + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// serveCodeGrant exchanges an authorization code for tokens.
-func (s *Server) serveCodeGrant(w http.ResponseWriter, r *http.Request) {
-	codeStr := r.Form.Get("code")
-	clientID, clientSecret := extractClientCredentials(r)
-	redirectURI := r.Form.Get("redirect_uri")
-	verifier := r.Form.Get("code_verifier")
-	resourceValues := r.Form["resource"]
-
-	// Any supplied resource must be exact and unambiguous. Public clients always
-	// require resource; google_confidential clients may omit it on code exchange
-	// (derived from the already route-bound authorization code).
-	if len(resourceValues) > 0 && !hasExactResource(resourceValues, s.RouteURL) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_target",
-			"error_description": "resource must be this route's canonical URL"})
-		return
+func mintRefreshFamilyID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
 	}
-	// Client-level revocation is rechecked here so a revoked client cannot
-	// redeem an already-issued authorization code. The registration must
-	// also belong to this route: a client_id minted through another
-	// authorization server is not an identity here.
-	client, cerr := s.scopedClient(clientID)
-	if cerr != nil || client.RevokedAt != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client",
-			"error_description": "client revoked"})
-		return
-	}
-	if client.ClientMode == "confidential" && !authenticateConfidentialClient(client, clientSecret) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client",
-			"error_description": "client authentication failed"})
-		return
-	}
-	if !(client.ClientMode == "confidential" && client.RefreshPolicy == "google_confidential") && !hasExactResource(resourceValues, s.RouteURL) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_target",
-			"error_description": "resource must be this route's canonical URL"})
-		return
-	}
-
-	// Scope-aware atomic consumption: the stored code's tenant/route must
-	// match this endpoint inside the store transaction. A foreign route's
-	// attempt is refused without consuming the code.
-	code, err := s.Store.ConsumeCode(codeStr, clientID, s.tenant(), s.RouteID)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": err.Error()})
-		return
-	}
-	if code.RedirectURI != redirectURI {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
-		return
-	}
-	if err := VerifyPKCE(code.ChallengeMethod, code.Challenge, verifier); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": err.Error()})
-		return
-	}
-	grant, err := s.Store.GetGrant(clientID, s.tenant(), s.RouteID)
-	if err != nil || validateGrantPolicyLive(s.Store, grant, s.tenant(), s.RouteID) != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "client is not approved for this route"})
-		return
-	}
-	accessJTI, err := MintJTI()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	grantedScope := strings.TrimSpace(code.Scope)
-	if grantedScope == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "authorization code is missing granted scope"})
-		return
-	}
-	access, err := s.Issuer.Mint(TokenClaims{
-		Issuer:   s.IssuerURL,
-		Subject:  clientID,
-		Audience: s.RouteURL,
-		Tenant:   s.tenant(),
-		Route:    s.RouteID,
-		Scope:    grantedScope,
-		Expiry:   time.Now().Add(s.tokenTTL()).Unix(),
-		ID:       accessJTI,
-	})
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	var refresh string
-	if hasScope(grantedScope, "offline_access") {
-		if client.ClientMode == "confidential" {
-			rtok, rerr := mintOpaqueRefreshToken()
-			if rerr != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			now := time.Now().UTC()
-			if err := s.Store.CreateOpaqueRefresh(OpaqueRefresh{
-				TokenHash:         HashSecret(rtok),
-				ClientID:          clientID,
-				Tenant:            s.tenant(),
-				Route:             s.RouteID,
-				Scope:             grantedScope,
-				ExpiresAt:         now.Add(s.refreshTTL()),
-				AbsoluteExpiresAt: now.Add(DefaultAbsoluteRefreshTTL),
-				LastUsedAt:        now,
-			}); err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			refresh = rtok
-		} else {
-			refreshJTI, err := MintJTI()
-			if err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			refresh, err = s.Issuer.Mint(TokenClaims{
-				Issuer:    s.IssuerURL,
-				Subject:   clientID,
-				Audience:  s.RouteURL,
-				Tenant:    s.tenant(),
-				Route:     s.RouteID,
-				Scope:     grantedScope,
-				Expiry:    time.Now().Add(s.refreshTTL()).Unix(),
-				ID:        refreshJTI,
-				TokenType: "refresh",
-			})
-			if err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-		}
-	}
-	resp := map[string]any{
-		"access_token": access,
-		"token_type":   "Bearer",
-		"expires_in":   int(s.tokenTTL().Seconds()),
-		"scope":        grantedScope,
-	}
-	if refresh != "" {
-		resp["refresh_token"] = refresh
-	}
-	isSynth := IsSyntheticProbeRequest(r)
-	_ = s.Store.RecordHostObservation(HostObservation{
-		TenantID:       s.tenant(),
-		RouteID:        s.RouteID,
-		CanonicalURL:   s.RouteURL,
-		ClientID:       clientID,
-		ClientKind:     ClassifyClientKind(client.RedirectURIs, isSynth),
-		Stage:          StageClientAuthorized,
-		ResultCategory: "ok",
-		IsSynthetic:    isSynth,
-		ObservedAt:     time.Now().UTC(),
-	})
-	writeJSON(w, http.StatusOK, resp)
+	return "rfam_" + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// serveRefreshGrant rotates a refresh token. Every check the code grant
-// applies to the client still applies here: the client must not be
-// revoked and its grant must still be ACTIVE, so an operator's revocation
-// terminates the refresh lineage without hunting individual tokens.
-func (s *Server) serveRefreshGrant(w http.ResponseWriter, r *http.Request) {
-	clientID, clientSecret := extractClientCredentials(r)
-	refreshStr := r.Form.Get("refresh_token")
-	resourceValues := r.Form["resource"]
-	if clientID == "" || refreshStr == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
-		return
+func mintBrowserProof() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
 	}
-	// Any supplied resource must be exact and unambiguous, regardless of client mode.
-	if len(resourceValues) > 0 && !hasExactResource(resourceValues, s.RouteURL) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_target",
-			"error_description": "resource must be this route's canonical URL"})
-		return
-	}
-	client, cerr := s.scopedClient(clientID)
-	if cerr != nil || client.RevokedAt != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client",
-			"error_description": "client revoked"})
-		return
-	}
-	if client.ClientMode == "confidential" {
-		if !authenticateConfidentialClient(client, clientSecret) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client",
-				"error_description": "client authentication failed"})
-			return
-		}
-		// Confidential clients may omit resource on refresh (derived from the
-		// bound grant), while any supplied foreign or ambiguous resource is rejected.
-		if len(resourceValues) > 0 && !hasExactResource(resourceValues, s.RouteURL) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_target",
-				"error_description": "resource must be this route's canonical URL"})
-			return
-		}
-		grant, err := s.Store.GetGrant(clientID, s.tenant(), s.RouteID)
-		if err != nil || validateGrantPolicyLive(s.Store, grant, s.tenant(), s.RouteID) != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-				"error_description": "client is not approved for this route"})
-			return
-		}
-		if client.RefreshPolicy == "google_confidential" {
-			rec, err := s.Store.ExtendOpaqueRefresh(
-				HashSecret(refreshStr), clientID, s.tenant(), s.RouteID, time.Now().UTC(), s.refreshTTL(),
-			)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-					"error_description": "refresh token invalid, expired, or revoked"})
-				return
-			}
-			grantedScope := strings.TrimSpace(rec.Scope)
-			if grantedScope == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-					"error_description": "refresh token has no stored scope; reauthorization required"})
-				return
-			}
-			accessJTI, err := MintJTI()
-			if err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			access, err := s.Issuer.Mint(TokenClaims{
-				Issuer:   s.IssuerURL,
-				Subject:  clientID,
-				Audience: s.RouteURL,
-				Tenant:   s.tenant(),
-				Route:    s.RouteID,
-				Scope:    grantedScope,
-				Expiry:   time.Now().Add(s.tokenTTL()).Unix(),
-				ID:       accessJTI,
-			})
-			if err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{
-				"access_token":  access,
-				"token_type":    "Bearer",
-				"expires_in":    int(s.tokenTTL().Seconds()),
-				"refresh_token": refreshStr,
-				"scope":         grantedScope,
-			})
-			return
-		}
-		newRtok, rerr := mintOpaqueRefreshToken()
-		if rerr != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		rec, err := s.Store.RotateOpaqueRefresh(
-			HashSecret(refreshStr), HashSecret(newRtok), clientID, s.tenant(), s.RouteID, time.Now().UTC(), s.refreshTTL(),
-		)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-				"error_description": "refresh token invalid, rotated, expired, or revoked"})
-			return
-		}
-		grantedScope := strings.TrimSpace(rec.Scope)
-		if grantedScope == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-				"error_description": "refresh token has no stored scope; reauthorization required"})
-			return
-		}
-		accessJTI, err := MintJTI()
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		access, err := s.Issuer.Mint(TokenClaims{
-			Issuer:   s.IssuerURL,
-			Subject:  clientID,
-			Audience: s.RouteURL,
-			Tenant:   s.tenant(),
-			Route:    s.RouteID,
-			Scope:    grantedScope,
-			Expiry:   time.Now().Add(s.tokenTTL()).Unix(),
-			ID:       accessJTI,
-		})
-		if err != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"access_token":  access,
-			"token_type":    "Bearer",
-			"expires_in":    int(s.tokenTTL().Seconds()),
-			"refresh_token": newRtok,
-			"scope":         grantedScope,
-		})
-		return
-	}
-	if !hasExactResource(resourceValues, s.RouteURL) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_target",
-			"error_description": "resource must be this route's canonical URL"})
-		return
-	}
-	claims, err := s.Issuer.Verify(refreshStr)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-			"error_description": "refresh token verification failed"})
-		return
-	}
-	// A refresh credential is only ever accepted here: an access token
-	// presented to this grant (or a refresh token at the tool path) is a
-	// credential-kind confusion and is refused.
-	if claims.TokenType != "refresh" || claims.ID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-			"error_description": "not a refresh token"})
-		return
-	}
-	if claims.Subject != clientID || !claims.ValidateAudience(s.RouteURL) ||
-		!claims.ValidateIssuer(s.IssuerURL) || claims.Tenant != s.tenant() || claims.Route != s.RouteID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-			"error_description": "refresh token is not bound to this client and route"})
-		return
-	}
-	// Rotation with replay detection: the presented token must be
-	// unrevoked. A rotated-out (replayed) token lands here and fails
-	// closed — RFC 6749 §6 behavior.
-	if revoked, rerr := s.Store.IsTokenRevoked(claims.ID, s.tenant(), s.RouteID); rerr != nil || revoked {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-			"error_description": "refresh token already rotated or revoked"})
-		return
-	}
-	if client, cerr := s.scopedClient(clientID); cerr != nil || client.RevokedAt != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client",
-			"error_description": "client revoked"})
-		return
-	}
-	grant, err := s.Store.GetGrant(clientID, s.tenant(), s.RouteID)
-	if err != nil || validateGrantPolicyLive(s.Store, grant, s.tenant(), s.RouteID) != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-			"error_description": "client is not approved for this route"})
-		return
-	}
-	// Burn the presented refresh token BEFORE minting the new pair, and
-	// let the burn decide: only the caller that actually burned the
-	// token may issue a replacement. Two simultaneous rotations of one
-	// refresh token therefore cannot both succeed — the loser is told
-	// invalid_grant instead of receiving a second live lineage.
-	burned, berr := s.Store.BurnToken(claims.ID, clientID, s.tenant(), s.RouteID)
-	if berr != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if !burned {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant",
-			"error_description": "refresh token already rotated or revoked"})
-		return
-	}
-	accessJTI, err := MintJTI()
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	grantedScope := claims.Scope
-	if grantedScope == "" {
-		grantedScope = "mcp:tools offline_access"
-	}
-	access, err := s.Issuer.Mint(TokenClaims{
-		Issuer:   s.IssuerURL,
-		Subject:  clientID,
-		Audience: s.RouteURL,
-		Tenant:   s.tenant(),
-		Route:    s.RouteID,
-		Scope:    grantedScope,
-		Expiry:   time.Now().Add(s.tokenTTL()).Unix(),
-		ID:       accessJTI,
-	})
-	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	var refresh string
-	if hasScope(grantedScope, "offline_access") {
-		if client.ClientMode == "confidential" {
-			rtok, rerr := mintOpaqueRefreshToken()
-			if rerr != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			now := time.Now().UTC()
-			if err := s.Store.CreateOpaqueRefresh(OpaqueRefresh{
-				TokenHash:         HashSecret(rtok),
-				ClientID:          clientID,
-				Tenant:            s.tenant(),
-				Route:             s.RouteID,
-				Scope:             grantedScope,
-				ExpiresAt:         now.Add(s.refreshTTL()),
-				AbsoluteExpiresAt: now.Add(DefaultAbsoluteRefreshTTL),
-				LastUsedAt:        now,
-			}); err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			refresh = rtok
-		} else {
-			refreshJTI, err := MintJTI()
-			if err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-			refresh, err = s.Issuer.Mint(TokenClaims{
-				Issuer:    s.IssuerURL,
-				Subject:   clientID,
-				Audience:  s.RouteURL,
-				Tenant:    s.tenant(),
-				Route:     s.RouteID,
-				Scope:     grantedScope,
-				Expiry:    time.Now().Add(s.refreshTTL()).Unix(),
-				ID:        refreshJTI,
-				TokenType: "refresh",
-			})
-			if err != nil {
-				http.Error(w, "internal error", http.StatusInternalServerError)
-				return
-			}
-		}
-	}
-	resp := map[string]any{
-		"access_token": access,
-		"token_type":   "Bearer",
-		"expires_in":   int(s.tokenTTL().Seconds()),
-		"scope":        grantedScope,
-	}
-	if refresh != "" {
-		resp["refresh_token"] = refresh
-	}
-	writeJSON(w, http.StatusOK, resp)
+	return "bp_" + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// refreshTTL bounds a refresh token. Zero selects DefaultRefreshTTL.
-func (s *Server) refreshTTL() time.Duration {
-	if s.RefreshTTL > 0 {
-		return s.RefreshTTL
+func consentProofCookieName(challenge string) string {
+	h := HashSecret(challenge)
+	if len(h) > 12 {
+		h = h[:12]
 	}
-	return DefaultRefreshTTL
+	return "ocliv_cns_" + h
 }
 
 // ServeRevoke implements RFC 7009 token revocation for the route.
 func (s *Server) ServeRevoke(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if bad, ok := hasQueryParam(r, "token", "token_type_hint", "client_id", "client_secret"); ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":             "invalid_request",
+			"error_description": "parameter " + bad + " must be sent in the POST body, not the URL query",
+		})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, MaxFormBody)
@@ -1703,8 +1249,8 @@ func (s *Server) ServeRevoke(w http.ResponseWriter, r *http.Request) {
 	// The relay rejects revoked grants at admission, so a revoked client's
 	// tokens stop working immediately even if the caller does not revoke each
 	// token. Revocation here is defense in depth.
-	tokenStr := r.Form.Get("token")
-	if tokenStr == "" {
+	tokenStr, okTok := singlePostParam(r, "token")
+	if !okTok || tokenStr == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
@@ -1738,6 +1284,9 @@ func (s *Server) ServeRevoke(w http.ResponseWriter, r *http.Request) {
 		if err := s.Store.RevokeToken(claims.ID, claims.Subject, s.tenant(), s.RouteID); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 			return
+		}
+		if s.OnTokenRevoked != nil {
+			s.OnTokenRevoked(s.tenant(), s.RouteID, claims.ID)
 		}
 	}
 	// Revoking the client's grant is the operator's kill switch; it is

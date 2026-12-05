@@ -442,6 +442,120 @@ CREATE INDEX IF NOT EXISTS idx_mcp_host_obs_route
   ON mcp_host_observations(tenant_id, route_id, observed_at DESC);
 `
 
+// schemaV25 adds durable publication-scoped authorization policies
+// (authz_publication_policies) and client-specific grant scopes
+// (authz_grants.allowed_scopes), migrating existing grants conservatively to
+// 'mcp:tools offline_access' without silently granting management write
+// authority (OCL-R13-001, OCL-R13-002).
+const schemaV25 = `
+CREATE TABLE IF NOT EXISTS authz_publication_policies (
+  tenant_id TEXT NOT NULL,
+  route_id TEXT NOT NULL,
+  purpose TEXT NOT NULL DEFAULT 'mcp',
+  allowed_scopes TEXT NOT NULL DEFAULT 'mcp:tools offline_access',
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, route_id)
+);
+ALTER TABLE authz_grants ADD COLUMN allowed_scopes TEXT NOT NULL DEFAULT 'mcp:tools offline_access';
+`
+
+// schemaV26 adds transaction-bound browser completion proof hashes on
+// authz_consent (OCL-PAIR-005) and durable refresh-token family identity on
+// authz_opaque_refresh so public and confidential rotating refresh tokens
+// revoke their active successor family on replay without disturbing unrelated
+// sessions (OCL-PAIR-009).
+const schemaV26 = `
+ALTER TABLE authz_consent ADD COLUMN browser_proof_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE authz_opaque_refresh ADD COLUMN family_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_authz_opaque_refresh_family
+  ON authz_opaque_refresh(family_id, client_id, tenant_id, route_id);
+`
+
+// schemaV27 adds owner-authorized, capability-bound connection enrollments.
+// Only the SHA-256 hash of the short-lived enrollment capability is persisted;
+// raw capability secrets are never stored in SQLite.
+const schemaV27 = `
+CREATE TABLE IF NOT EXISTS authz_enrollments (
+    id                TEXT PRIMARY KEY,
+    cap_hash          TEXT NOT NULL UNIQUE,
+    tenant_id         TEXT NOT NULL,
+    route_id          TEXT NOT NULL,
+    owner_key_id      TEXT NOT NULL,
+    label             TEXT NOT NULL DEFAULT '',
+    allowed_scopes    TEXT NOT NULL DEFAULT '',
+    state             TEXT NOT NULL,
+    claimed_client_id TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    expires_at        TEXT NOT NULL,
+    claimed_at        TEXT,
+    redeemed_at       TEXT,
+    revoked_at        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_authz_enrollments_route ON authz_enrollments(tenant_id, route_id, state);
+CREATE INDEX IF NOT EXISTS idx_authz_enrollments_client ON authz_enrollments(claimed_client_id);
+CREATE INDEX IF NOT EXISTS idx_authz_enrollments_expires ON authz_enrollments(expires_at);
+CREATE TABLE IF NOT EXISTS authz_enrollment_candidates (
+    enrollment_id TEXT NOT NULL,
+    client_id     TEXT NOT NULL,
+    tenant_id     TEXT NOT NULL,
+    route_id      TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    PRIMARY KEY (enrollment_id, client_id)
+);
+CREATE INDEX IF NOT EXISTS idx_authz_enrollment_candidates_client ON authz_enrollment_candidates(client_id);
+`
+
+// schemaV28 completes OCL-CLOSE-003 observation records AND introduces
+// owner-issued agent API credentials (OCL-AGENT-002). Each host observation
+// names the MCP operation it covers (initialize, tools/list, tools/call,
+// other) so lifecycle projection can require a proven tool invocation rather
+// than any HTTP 200 before reporting "Operational". Empty/legacy rows mean
+// "not classified" and never prove operation.
+//
+// authz_agent_credentials persists ONLY the SHA-256 hash of each agent API
+// key; raw keys are returned exactly once at issuance or rotation. Every
+// credential binds one durable agent client identity to exactly one
+// (tenant, route) under one issuing owner key.
+const schemaV28 = `
+ALTER TABLE mcp_host_observations ADD COLUMN mcp_op_kind TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS authz_agent_credentials (
+    id           TEXT PRIMARY KEY,
+    client_id    TEXT NOT NULL,
+    tenant_id    TEXT NOT NULL,
+    route_id     TEXT NOT NULL,
+    owner_key_id TEXT NOT NULL,
+    label        TEXT NOT NULL DEFAULT '',
+    secret_hash  TEXT NOT NULL UNIQUE,
+    created_at   TEXT NOT NULL,
+    expires_at   TEXT NOT NULL,
+    revoked_at   TEXT,
+    last_used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_credentials_route
+  ON authz_agent_credentials(tenant_id, route_id);
+CREATE INDEX IF NOT EXISTS idx_agent_credentials_client
+  ON authz_agent_credentials(client_id);
+`
+
+// schemaV29 binds MCP observations to the admitted publisher generation and
+// exchange correlation ID. Historical rows retain zero/empty values and
+// cannot satisfy a generation-filtered readiness check.
+const schemaV29 = `
+ALTER TABLE mcp_host_observations ADD COLUMN publisher_generation INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_host_observations ADD COLUMN exchange_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE mcp_host_observations ADD COLUMN request_id_fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE mcp_host_observations ADD COLUMN request_classified INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_host_observations ADD COLUMN response_correlated INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_host_observations ADD COLUMN response_committed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_host_observations ADD COLUMN protocol_validated INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_host_observations ADD COLUMN application_succeeded INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_host_observations ADD COLUMN terminal_outcome TEXT NOT NULL DEFAULT '';
+ALTER TABLE mcp_host_observations ADD COLUMN credential_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE mcp_host_observations ADD COLUMN admitted_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE mcp_host_observations ADD COLUMN publisher_lease_id TEXT NOT NULL DEFAULT '';
+`
+
 // applyMigration runs one versioned migration body and its version
 // stamp in a single transaction: a failure anywhere rolls back the
 // body, so a version is never recorded for half-applied work (P1-2).
@@ -466,7 +580,7 @@ func applyMigration(sqldb *sql.DB, version int, body string) error {
 }
 
 // currentSchema is the newest version Open must reach.
-const currentSchema = 24
+const currentSchema = 29
 
 // SchemaVersion is the exported current schema version for tools that must
 // refuse unknown/newer databases without opening (and thereby migrating)
@@ -669,6 +783,11 @@ func Open(path string) (*DB, error) {
 		{22, schemaV22},
 		{23, schemaV23},
 		{24, schemaV24},
+		{25, schemaV25},
+		{26, schemaV26},
+		{27, schemaV27},
+		{28, schemaV28},
+		{29, schemaV29},
 	}
 	for _, m := range migrations {
 		var v int

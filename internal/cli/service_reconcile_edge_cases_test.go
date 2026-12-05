@@ -103,6 +103,7 @@ func TestHelperProcessHostJSON(t *testing.T) {
 	_ = os.Setenv("OCLIV_CONFIG_DIR", cfgDir)
 	_ = os.Setenv("OCLIV_PROFILE", "")
 	_ = os.Setenv("USER", "testuser")
+	_ = os.Setenv("INVOCATION_ID", testSystemdInvocationID)
 
 	switch scenario {
 	case "success":
@@ -121,8 +122,16 @@ func TestHelperProcessHostJSON(t *testing.T) {
 				return http.StatusOK, []byte(`{}`), nil
 			},
 			systemctl: func(args ...string) (string, error) {
+				if len(args) >= 2 && (args[0] == "start" || args[0] == "restart") && strings.HasPrefix(args[1], "ocliv-publisher@") {
+					if st, serr := openServicesForProfile("default"); serr == nil {
+						if rec, ok, _ := st.Get("sub-tools"); ok {
+							_, _ = writeRuntimeConfigEvidence("default", rec, runtimeRolePublisher)
+						}
+					}
+					return "", nil
+				}
 				if len(args) > 0 && args[0] == "show" {
-					return "loaded", nil
+					return mockSystemdShow(args, testSystemdInvocationID), nil
 				}
 				if len(args) > 0 && args[0] == "is-enabled" {
 					return "enabled", nil

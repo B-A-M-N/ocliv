@@ -15,8 +15,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/B-A-M-N/ocliv/internal/secfile"
 )
 
 // LeaseStoreDir holds one JSON record per lease inside the agent data dir.
@@ -124,18 +125,9 @@ func (s *LeaseStore) path(leaseID string) (string, error) {
 	return filepath.Join(s.dir, leaseID+".json"), nil
 }
 
-// withLock serializes writers across processes sharing the data dir.
+// withLock serializes writers across processes sharing the data dir (SEC-002).
 func (s *LeaseStore) withLock(fn func() error) error {
-	f, err := os.OpenFile(filepath.Join(s.dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
-	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return fn()
+	return secfile.WithFileLock(filepath.Join(s.dir, ".lock"), fn)
 }
 
 // Save writes one lease record atomically (temp file + rename, 0600).

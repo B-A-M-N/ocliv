@@ -240,6 +240,34 @@ policy in addition to the publisher request.
 
 ---
 
+## Agent API credentials
+
+Managed MCP routes accept a second authentication mechanism alongside
+interactive OAuth: agent API keys (`ocliv_ak_...`, issued with
+`ocliv connect agent create`). Security properties:
+
+- **Route-scoped, least privilege.** A credential authenticates exactly one
+  durable agent client identity to exactly one `(tenant, route)`, with
+  `mcp:tools` scope only — management scopes (`ocliv:write`) are never
+  grantable through an agent credential.
+- **One-time secret display.** Only the SHA-256 digest of the key is stored;
+  the raw key is returned exactly once at issuance or rotation and is never
+  recoverable.
+- **Bounded lifetime.** Default 30 days, minimum 60 seconds, maximum 365
+  days; validation is shared across the CLI, relay handlers, and Control
+  Center.
+- **Not an authority escalation.** An agent key is not a provider inference
+  key, not a publisher enrollment key, and not an Ocliv admin credential; it
+  rides the visitor admission path and never the publisher management plane.
+- **Rollback-guarded restore.** Backup restore refuses to resurrect a revoked
+  credential, re-extend a shortened lifetime, reassociate a credential with a
+  different client identity or issuing owner key, or reintroduce an active
+  backup-only credential whose expiry has not passed.
+- **Immediate termination.** Rotation and revocation terminate live streams
+  authenticated by the previous key after commit.
+
+---
+
 ## No Tailscale requirement
 
 Ocliv has no dependency on Tailscale or any VPN. Publisher-to-relay

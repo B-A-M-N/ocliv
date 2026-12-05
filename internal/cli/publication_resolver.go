@@ -10,27 +10,37 @@ import (
 	"github.com/B-A-M-N/ocliv/internal/identity"
 )
 
+type relayPublicationSessionEvidence struct {
+	LeaseID     string `json:"lease_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Generation  uint64 `json:"generation,omitempty"`
+	AgentKeyID  string `json:"agent_key_id,omitempty"`
+	SessionLive bool   `json:"session_live"`
+}
+
 // relayPublication models an item returned by GET /v1/agent/mcp-routes
 // (matching internal/relay.agentPublicationView).
 type relayPublication struct {
-	RouteID          string   `json:"route_id"`
-	Host             string   `json:"external_host,omitempty"`
-	URL              *string  `json:"url"`
-	Profile          string   `json:"profile,omitempty"`
-	Name             string   `json:"pub_name,omitempty"`
-	LeaseID          *string  `json:"lease_id"`
-	CreatedAt        string   `json:"created_at,omitempty"`
-	RevokedAt        *string  `json:"revoked_at"`
-	VerifiedAt       *string  `json:"verified_at"`
-	PublicationState string   `json:"publication_state"`
-	DesiredEnabled   bool     `json:"desired_enabled"`
-	StateGeneration  int64    `json:"state_generation"`
-	LeaseState       *string  `json:"lease_state"`
-	SessionLive      bool     `json:"session_live"`
-	HostBinding      string   `json:"host_binding"`
-	Admission        string   `json:"admission"`
-	AdmissionReason  string   `json:"admission_reason"`
-	TrustedClients   []string `json:"trusted_clients,omitempty"`
+	RouteID          string                           `json:"route_id"`
+	OwnerKeyID       string                           `json:"owner_key_id,omitempty"`
+	Host             string                           `json:"external_host,omitempty"`
+	URL              *string                          `json:"url"`
+	Profile          string                           `json:"profile,omitempty"`
+	Name             string                           `json:"pub_name,omitempty"`
+	LeaseID          *string                          `json:"lease_id"`
+	CreatedAt        string                           `json:"created_at,omitempty"`
+	RevokedAt        *string                          `json:"revoked_at"`
+	VerifiedAt       *string                          `json:"verified_at"`
+	PublicationState string                           `json:"publication_state"`
+	DesiredEnabled   bool                             `json:"desired_enabled"`
+	StateGeneration  int64                            `json:"state_generation"`
+	LeaseState       *string                          `json:"lease_state"`
+	SessionLive      bool                             `json:"session_live"`
+	SessionEvidence  *relayPublicationSessionEvidence `json:"session_evidence,omitempty"`
+	HostBinding      string                           `json:"host_binding"`
+	Admission        string                           `json:"admission"`
+	AdmissionReason  string                           `json:"admission_reason"`
+	TrustedClients   []string                         `json:"trusted_clients,omitempty"`
 }
 
 func (p relayPublication) urlString() string {

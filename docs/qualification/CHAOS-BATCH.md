@@ -19,8 +19,8 @@ no credential or infrastructure changes. Tree clean at commit.
 | D1 | Cleartext LAN relay URL | `config.CheckRelayTLS` | PASS |
 | D2 | Unresolvable relay hostname | `cli.performEnroll` | PASS |
 | D3 | TLS impostor (loopback) | enrollment handshake | PASS |
-| D4 | Cleartext via hosts-DNS to live LAN impostor (10.9.66.20) | enrollment | PASS |
-| D5 | HTTPS via hosts-DNS to live LAN impostor (10.9.66.20) | enrollment | PASS |
+| D4 | Cleartext via hosts-DNS to live LAN impostor (192.0.2.20) | enrollment | PASS |
+| D5 | HTTPS via hosts-DNS to live LAN impostor (192.0.2.20) | enrollment | PASS |
 | D6 | Live dynv6 error shapes (bogus token) | `setup.UpdateDynv6` | PARTIAL |
 | F1 | Bounded fuzz campaign (4 targets, ~270s) | `lease`, `proxy` parsers | PASS |
 

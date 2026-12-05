@@ -492,7 +492,7 @@ func TestRelayServeRefusesPublicListen(t *testing.T) {
 	// edge: all must fail before binding or creating relay state (P0-02).
 	// A valid domain is supplied so the refusal is proven to come from
 	// listen validation, not domain validation.
-	for _, listen := range []string{"0.0.0.0:18081", "10.9.66.20:18081", "100.64.0.1:18081", "192.168.1.10:18081"} {
+	for _, listen := range []string{"0.0.0.0:18081", "192.168.50.20:18081", "100.64.0.1:18081", "192.168.1.10:18081"} {
 		dir := filepath.Join(t.TempDir(), "data")
 		code := cmdRelayServe([]string{"--listen=" + listen, "--data", dir, "--domain=ocliv.test"})
 		if code != apperr.ExitCLIValidation {

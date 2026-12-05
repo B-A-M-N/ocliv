@@ -14,7 +14,7 @@
  *     rejects replayed nonces fail-closed.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { readSecureFileSync, SecureFileError } from './secure-file.mjs';
 
 export class PermissionError extends Error {
   constructor(code, message, extra = null) {
@@ -145,28 +145,31 @@ export function loadPermissionsPolicyFromObject(doc) {
 }
 
 export function loadPermissionsPolicyFile(filePath) {
+  const { policy } = loadPermissionsPolicyFileWithStat(filePath);
+  return policy;
+}
+
+function loadPermissionsPolicyFileWithStat(filePath) {
   if (!filePath || typeof filePath !== 'string') {
     throw new PermissionError('POLICY_MISSING', 'Permissions policy file path is required');
   }
-  let st;
+  let content;
+  let stat;
   try {
-    st = lstatSync(filePath);
-  } catch {
-    throw new PermissionError('POLICY_MISSING', `Permissions policy unreadable: ${filePath}`);
-  }
-  if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o077) !== 0) {
-    throw new PermissionError('POLICY_INSECURE', `Permissions policy must be a regular 0600 file: ${filePath}`);
-  }
-  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
-    throw new PermissionError('POLICY_INSECURE', `Permissions policy must be owned by the current operator UID: ${filePath}`);
+    ({ content, stat } = readSecureFileSync(filePath, { maxBytes: 256 * 1024, label: 'Permissions policy' }));
+  } catch (err) {
+    if (err instanceof SecureFileError && err.kind === 'UNREADABLE') {
+      throw new PermissionError('POLICY_MISSING', err.message);
+    }
+    throw new PermissionError('POLICY_INSECURE', err?.message || `Permissions policy must be a regular 0600 file: ${filePath}`);
   }
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    parsed = JSON.parse(content);
   } catch {
     throw new PermissionError('INVALID_POLICY', `Permissions policy is not valid JSON: ${filePath}`);
   }
-  return loadPermissionsPolicyFromObject(parsed);
+  return { policy: loadPermissionsPolicyFromObject(parsed), stat };
 }
 
 export class PermissionsEnforcer {
@@ -180,7 +183,7 @@ export class PermissionsEnforcer {
     this._lastSig = null;
     if (this.policyFilePath) {
       try {
-        const st = lstatSync(this.policyFilePath);
+        const { stat: st } = readSecureFileSync(this.policyFilePath, { maxBytes: 256 * 1024, label: 'Permissions policy' });
         this._lastSig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
       } catch {
         this._lastSig = null;
@@ -195,15 +198,10 @@ export class PermissionsEnforcer {
    */
   reloadIfNeeded() {
     if (!this.policyFilePath) return;
-    let st;
-    try {
-      st = lstatSync(this.policyFilePath);
-    } catch {
-      throw new PermissionError('POLICY_MISSING', `Permissions policy unreadable: ${this.policyFilePath}`);
-    }
+    const { policy, stat: st } = loadPermissionsPolicyFileWithStat(this.policyFilePath);
     const sig = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
     if (sig !== this._lastSig) {
-      this.policy = loadPermissionsPolicyFile(this.policyFilePath);
+      this.policy = policy;
       this._lastSig = sig;
     }
   }

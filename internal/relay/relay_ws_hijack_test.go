@@ -12,14 +12,17 @@ package relay
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/B-A-M-N/ocliv/internal/protocol"
+	"github.com/coder/websocket"
 )
 
 func TestDrainHijackedBytesForwardsBuffered(t *testing.T) {
@@ -53,6 +56,40 @@ func TestDrainHijackedBytesForwardsBuffered(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("empty buffer forwarded: calls=%d, want 1", calls)
+	}
+}
+
+func TestWrappedWebSocketClosesOnQuietAuthorityCancellation(t *testing.T) {
+	s, _ := newLifecycleServer(t)
+	relayEnd, publisherEnd := net.Pipe()
+	defer relayEnd.Close()
+	defer publisherEnd.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go func() {
+			raw, err := protocol.MarshalJSON(protocol.UpgradeAccept{
+				Type: "upgrade_accept", Accept: wsAccept(r.Header.Get("Sec-WebSocket-Key")),
+			})
+			if err == nil {
+				_ = protocol.WriteFrame(publisherEnd, protocol.FUpgradeAccept, raw)
+			}
+			// Keep the peer open without reading or sending further bytes.
+		}()
+		s.serveWebSocket(&statusCaptureWriter{ResponseWriter: w}, r.WithContext(ctx), relayEnd, "", &routeTarget{}, nil)
+	}))
+	defer server.Close()
+	dialCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stop()
+	client, _, err := websocket.Dial(dialCtx, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseNow()
+	cancel()
+	_, _, err = client.Read(dialCtx)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("authority cancellation did not close the quiet websocket: %v", err)
 	}
 }
 

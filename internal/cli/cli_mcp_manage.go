@@ -264,27 +264,49 @@ func safeServiceSummary(rec config.ServiceRecord) map[string]any {
 }
 
 func safeStatusReport(rep ServiceStatusReport) map[string]any {
-	return map[string]any{
-		"name":               rep.Name,
-		"service_id":         rep.ServiceID,
-		"type":               rep.Type,
-		"profile":            rep.Profile,
-		"desired_state":      rep.DesiredState,
-		"observed_state":     rep.State,
-		"health":             rep.Health,
-		"running_now":        rep.RunningNow,
-		"process_state":      rep.ProcessState,
-		"relay_state":        rep.RelayState,
-		"publication_id":     rep.PublicationID,
-		"public_url":         rep.PublicURL,
-		"authentication":     rep.AuthProfile,
-		"backend_available":  rep.BackendAvailable,
-		"public_transport":   rep.PublicTransport,
-		"public_verified":    rep.PublicVerified,
-		"verification_level": rep.VerificationLevel,
-		"layers":             rep.Layers,
-		"last_failure":       rep.LastFailure,
+	wantGen := rep.DesiredConfigGeneration
+	if wantGen <= 0 {
+		wantGen = 1
 	}
+	configApplied := rep.AppliedConfigGeneration >= wantGen
+	pendingVerification := rep.State == ServiceStateServing && (!rep.CurrentRuntimeVerified || !configApplied)
+	out := map[string]any{
+		"name":                     rep.Name,
+		"service_id":               rep.ServiceID,
+		"type":                     rep.Type,
+		"profile":                  rep.Profile,
+		"desired_state":            rep.DesiredState,
+		"observed_state":           rep.State,
+		"health":                   rep.Health,
+		"running_now":              rep.RunningNow,
+		"process_state":            rep.ProcessState,
+		"relay_state":              rep.RelayState,
+		"publication_id":           rep.PublicationID,
+		"public_url":               rep.PublicURL,
+		"authentication":           rep.AuthProfile,
+		"backend_available":        rep.BackendAvailable,
+		"public_transport":         rep.PublicTransport,
+		"public_verified":          rep.PublicVerified,
+		"verification_level":       rep.VerificationLevel,
+		"desired_generation":       rep.DesiredConfigGeneration,
+		"applied_generation":       rep.AppliedConfigGeneration,
+		"observed_generation":      rep.ObservedConfigGeneration,
+		"configuration_applied":    configApplied,
+		"current_runtime_verified": rep.CurrentRuntimeVerified,
+		"pending_verification":     pendingVerification,
+		"layers":                   rep.Layers,
+		"last_failure":             rep.LastFailure,
+	}
+	if rep.Reconcile != nil {
+		out["operation_id"] = rep.Reconcile.OperationID
+		out["operation_kind"] = rep.Reconcile.OperationKind
+		out["operation_phase"] = string(rep.Reconcile.Phase)
+		out["recovery_disposition"] = string(rep.Reconcile.Disposition)
+		out["last_error_code"] = rep.Reconcile.LastErrorCode
+		out["last_error_detail"] = rep.Reconcile.LastErrorDetail
+		out["proof_deadline"] = rep.Reconcile.ProofDeadline
+	}
+	return out
 }
 
 // handleMCPManageTool dispatches ONLY the 20 advertised OCL-012/013 tools

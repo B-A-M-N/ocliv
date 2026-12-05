@@ -1,7 +1,7 @@
 # Funnel lab (throwaway public-ingress test)
 
 Lab-only procedure. Funnel is NOT a product ingress path; see
-[OPERATOR.md](/home/bamn/ocliv/docs/OPERATOR.md). Tear down with
+[OPERATOR.md](OPERATOR.md). Tear down with
 `tailscale funnel reset` when done.
 
 ## Layout (outside the repo; never commit)
@@ -14,13 +14,14 @@ Lab-only procedure. Funnel is NOT a product ingress path; see
 
 ```sh
 cd ~/ocliv-funnel-lab
+: "${FUNNEL_HOST:?set FUNNEL_HOST to your disposable Funnel hostname}"
 ./mcp-auth-fixture -port 18765 >>fixture.log 2>&1 &
 ./ocliv relay serve --listen 127.0.0.1:18082 --data ./data \
   --domain funnel-lab.test \
-  --relay-host pop-os.tail8d285a.ts.net \
-  --mcp-host pop-os.tail8d285a.ts.net >>relay.log 2>&1 &
+  --relay-host "$FUNNEL_HOST" \
+  --mcp-host "$FUNNEL_HOST" >>relay.log 2>&1 &
 ./ocliv relay issue-enroll --data ./data --tenant lab   # one-time code
-HOME=$PWD/pubhome ./ocliv login --relay https://pop-os.tail8d285a.ts.net --code-file <(code)
+HOME=$PWD/pubhome ./ocliv login --relay "https://$FUNNEL_HOST" --code-file <(code)
 HOME=$PWD/pubhome setsid -f ./ocliv mcp publish \
   --local http://127.0.0.1:18765/mcp --auth upstream-oauth \
   --name funnellab --resource-file $PWD/resource.url >>publish.log 2>&1
@@ -51,7 +52,7 @@ curl $R -X POST -H 'Content-Type: application/json' \
 - Reboot wipes `/tmp` and all services. Restore order: relay →
   Skybridge (`:18772`) → publisher → `sudo tailscale funnel --bg 18082`;
   the publisher only attaches once the public URL answers.
-  Rollback build: `~/ocliv-funnel-lab/rollback/dist-de31fd5`.
+  Rollback build: `~/ocliv-funnel-lab/rollback/previous-bundle`.
 
 ## Shutdown
 
@@ -93,9 +94,9 @@ Release plugin ZIP with the live route URL is built per-publication
 via `packaging/mcp/build-plugin.sh --release` (never commit a
 transient route URL into `plugin/mcp.json`).
 
-## Auth0 mgmt route (operator checklist, 2026-11-02)
+## Auth0 mgmt route (operator checklist)
 
-Live route `.../r/oadEddDa1TGACd9aW-762w/mcp` (Skybridge `:18772`,
+Live route `.../r/management-example/mcp` (Skybridge `:18772`,
 scopes `ocliv:read`/`ocliv:write`, audience = route URL). ChatGPT needs:
 
 - Application client (Regular Web App) with the exact callback URL from
@@ -104,7 +105,7 @@ scopes `ocliv:read`/`ocliv:write`, audience = route URL). ChatGPT needs:
 - `ocliv` API granting `ocliv:read` (and `ocliv:write` when writes are
   qualified); RS256; "Resource Parameter Compatibility" + "Include
   Issuer in Authorization Responses" toggles on; **login connection
-  enabled for the app** (missing piece found 2026-11-02).
+  enabled for the app**.
 - ChatGPT form: Default + Base scopes `ocliv:read` (not `mcp:tools`),
   client ID/secret pasted (no open DCR on Auth0 Free), `offline_access`
   unchecked unless granted.

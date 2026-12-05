@@ -298,298 +298,27 @@ func clearLocalRevokedLeases(store *config.ServiceStore, rec config.ServiceRecor
 // 2. Disable public forwarding on the relay FIRST (desired_enabled=0, close lease, evict session).
 // 3. Confirm public route admission is denied (404/503).
 // 4. Stop local supervisor units (publisher + managed backend if any).
-// Never deletes/unpublishes the route and never converts uncertainty into success.
+// All serialized inside the canonical cross-process operation coordinator
+// (OCL-R10-008).
 func stopServiceAuthoritatively(store *config.ServiceStore, rec config.ServiceRecord, k *identity.KeyPair, keyID string, ops serviceOps) serviceStopResult {
-	res := serviceStopResult{
-		Name:          rec.Name,
-		PublicationID: rec.PublicationID,
-		RetainedURL:   rec.PublicURL,
-	}
-
-	prevDesired := rec.DesiredState
-
-	// 1. Record desired disabled state durably via CAS.
-	updated, err := store.UpdateCAS(rec.Name, rec.Revision, func(r *config.ServiceRecord) error {
-		r.DesiredState = config.DesiredDisabled
-		return nil
-	})
-	if err != nil {
-		res.State = ServiceStateUnknown
-		res.Detail = "failed to persist desired disabled state: " + err.Error()
-		return res
-	}
-	rec = updated
-
-	prof := rec.Profile
-	if prof == "" {
-		prof = "default"
-	}
-	relayURL := rec.RelayURL
-	if relayURL == "" {
-		relayURL = agentRelayURLForProfile(prof)
-	}
-
-	// Enforce ownership invariant before reasoning about remote absence.
-	// Never interpret "nothing visible under key B" as "nothing exists under key A".
-	// When an explicit PublicationID or LeaseID is already known, the signed
-	// POST /disable or /revoke itself enforces relay-side ownership directly
-	// without requiring an extra preflight GET inventory round-trip.
-	var remoteErr string
-	needAbsenceProof := (rec.Type == "http" && rec.LeaseID == "") || (rec.Type != "http" && rec.PublicationID == "")
-	if err := validateIdentitySchemaVersion(rec); err != nil {
-		remoteErr = err.Error()
-	} else if err := verifyServiceIdentityOwnership(rec, keyID, relayURL); err != nil {
-		remoteErr = err.Error()
-	} else if needAbsenceProof && identityNeedsBinding(rec) && hasPriorPublicationEvidence(rec) {
-		if migrated, merr := migrateLegacyServiceIdentity(store, rec, k, keyID, relayURL, ops); merr != nil {
-			remoteErr = merr.Error()
-		} else {
-			rec = migrated
-		}
-	}
-
-	// 2. Revoke public forwarding authority FIRST (for MCP routes AND HTTP leases),
-	//    recording any remote uncertainty without skipping local shutdown.
-	httpNeverPublished := rec.Type == "http" && rec.LeaseID == "" && rec.PublicURL == "" && prevDesired == config.DesiredConfigured
-	var revokedHTTPIDs []string
-	if remoteErr == "" && rec.Type == "http" {
-		if !httpNeverPublished {
-			ids, discURL, rerr := revokeAllMatchingHTTPLeases(relayURL, k, keyID, rec, ops)
-			revokedHTTPIDs = ids
-			if res.RetainedURL == "" && discURL != "" {
-				res.RetainedURL = discURL
-			}
-			if rerr != nil {
-				remoteErr = rerr.Error()
-			}
-			if len(revokedHTTPIDs) > 0 {
-				// Any lease ID already confirmed revoked by the relay must be
-				// cleared locally immediately so a subsequent `service start`
-				// never attempts to resume a dead REVOKED lease even if the
-				// public edge denial probe is unconfirmed.
-				clearLocalRevokedLeases(store, rec, revokedHTTPIDs)
-			}
-			if remoteErr == "" && res.RetainedURL != "" {
-				if perr := confirmHTTPOffline(res.RetainedURL, ops); perr != nil {
-					remoteErr = perr.Error()
-				}
-			}
-		}
-	} else if remoteErr == "" {
-		pubID := rec.PublicationID
-		if pubID == "" {
-			foundID, foundURL, found, rerr := resolveRelayPublication(relayURL, k, keyID, rec, ops)
-			if rerr != nil {
-				remoteErr = rerr.Error()
-			} else if found {
-				pubID = foundID
-				res.PublicationID = foundID
-				if foundURL != "" {
-					res.RetainedURL = foundURL
-				}
-				_, _ = store.UpdateCAS(rec.Name, 0, func(r *config.ServiceRecord) error {
-					r.PublicationID = foundID
-					if foundURL != "" {
-						r.PublicURL = foundURL
-					}
-					return nil
-				})
-			}
-		}
-
-		if pubID != "" && remoteErr == "" {
-			st, body, callErr := ops.mgmtCall(relayURL, k, keyID, http.MethodPost, "/v1/agent/mcp-routes/"+pubID+"/disable")
-			if callErr != nil {
-				remoteErr = "relay unreachable during disable confirmation: " + callErr.Error()
-			} else if st != http.StatusOK && st != http.StatusNotFound {
-				remoteErr = fmt.Sprintf("relay disable returned %d: %s", st, strings.TrimSpace(string(body)))
-			} else if st == http.StatusOK {
-				var dis struct {
-					DesiredEnabled  bool  `json:"desired_enabled"`
-					StateGeneration int64 `json:"state_generation"`
-					SessionLive     bool  `json:"session_live"`
-				}
-				if err := json.Unmarshal(body, &dis); err != nil || dis.DesiredEnabled || dis.SessionLive {
-					remoteErr = "relay did not confirm session teardown"
-				} else {
-					_, _ = store.UpdateCAS(rec.Name, 0, func(r *config.ServiceRecord) error {
-						if dis.StateGeneration > 0 {
-							r.StateGeneration = dis.StateGeneration
-						}
-						return nil
-					})
-				}
-			}
-		}
-
-		// 3. Confirm public-route admission is denied (404/503, never 200/401).
-		if remoteErr == "" && res.RetainedURL != "" {
-			code, err := ops.probePub(res.RetainedURL, 5*time.Second)
-			if err != nil {
-				remoteErr = "public route denial probe failed: " + err.Error()
-			} else if code != http.StatusNotFound && code != http.StatusServiceUnavailable {
-				remoteErr = fmt.Sprintf("public route still answered HTTP %d after disable", code)
-			}
-		}
-	}
-
-	// 4. Always stop local supervisor units once DesiredDisabled is persisted.
-	localStopped := true
-	var localErr string
-	if rec.SystemdUnit != "" {
-		ev := stopAndVerifyUnit(rec.SystemdUnit, false, ops)
-		if !ev.StoppedNow {
-			localStopped = false
-			localErr = ev.Error
-		}
-	}
-	if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-		evBe := stopAndVerifyUnit(rec.BackendUnit, false, ops)
-		if !evBe.StoppedNow {
-			localStopped = false
-			if localErr != "" {
-				localErr += "; " + evBe.Error
-			} else {
-				localErr = evBe.Error
-			}
-		}
-	}
-
-	if remoteErr == "" && httpNeverPublished {
-		res.RemoteDisabled = false
-		res.RemoteDisableStatus = "NEVER_PUBLISHED"
-	} else if remoteErr == "" {
-		res.RemoteDisabled = true
-		res.RemoteDisableStatus = "CONFIRMED"
-	} else {
-		res.RemoteDisabled = false
-		if rec.Type == "http" {
-			res.RemoteDisableStatus = "REMOTE_DISABLE_UNCONFIRMED"
-		} else {
-			res.RemoteDisableStatus = "UNCONFIRMED"
-		}
-	}
-	res.LocalStopped = localStopped
-
-	if remoteErr != "" {
-		res.State = "STOP_UNCONFIRMED"
-		if localStopped {
-			res.Detail = "local units stopped, but remote disable unconfirmed: " + remoteErr
-		} else {
-			res.Detail = localErr + "; remote: " + remoteErr
-		}
-		return res
-	}
-	if !localStopped {
-		res.State = "STOP_UNCONFIRMED"
-		res.Detail = "public route disabled, but " + localErr
-		return res
-	}
-
-	res.Stopped = true
-	res.State = ServiceStateDisabled
-	return res
+	return executeCoordinatedStop(store, rec, k, keyID, ops)
 }
 
 func stopAndCleanupLocalService(store *config.ServiceStore, rec config.ServiceRecord, ops serviceOps) error {
-	if rec.SystemdUnit != "" {
-		ev := stopAndVerifyUnit(rec.SystemdUnit, true, ops)
-		if !ev.StoppedNow || !ev.DisabledForReboot {
-			return fmt.Errorf("%s", ev.Error)
-		}
-	}
-	if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-		evBe := stopAndVerifyUnit(rec.BackendUnit, true, ops)
-		if !evBe.StoppedNow || !evBe.DisabledForReboot {
-			return fmt.Errorf("%s", evBe.Error)
-		}
-	}
-	if envPath, err := serviceEnvPath(rec); err == nil {
-		_ = os.Remove(envPath)
-	}
-	_, err := store.Delete(rec.Name)
-	return err
+	return executeCoordinatedForgetLocal(store, rec, ops)
 }
 
 func forgetLocalService(store *config.ServiceStore, rec config.ServiceRecord, ops serviceOps) error {
 	fmt.Fprintf(os.Stderr, "warning: --forget-local deletes local service %q without verifying or removing remote relay publication %q\n", rec.Name, rec.PublicationID)
-	return stopAndCleanupLocalService(store, rec, ops)
+	return executeCoordinatedForgetLocal(store, rec, ops)
 }
 
-// removeServiceAuthoritatively verifies remote publication ownership in the
-// signed inventory, deletes it remotely, confirms absence, and only then
-// stops local units and deletes the local service definition.
+// removeServiceAuthoritatively delegates the ENTIRE authoritative removal
+// lifecycle (remote revocation/deletion + absence confirmation + local unit
+// stop/disable + phased RemovalTombstone + DeleteCAS + ownership-safe cleanup)
+// to the canonical operation coordinator (OCL-R11-005).
 func removeServiceAuthoritatively(store *config.ServiceStore, rec config.ServiceRecord, k *identity.KeyPair, keyID string, ops serviceOps) (string, error) {
-	prof := rec.Profile
-	if prof == "" {
-		prof = "default"
-	}
-	relayURL := rec.RelayURL
-	if relayURL == "" {
-		relayURL = agentRelayURLForProfile(prof)
-	}
-	// Enforce ownership invariant before reasoning about remote absence.
-	if err := validateIdentitySchemaVersion(rec); err != nil {
-		return "", err
-	}
-	if err := verifyServiceIdentityOwnership(rec, keyID, relayURL); err != nil {
-		return "", err
-	}
-	needAbsenceProof := (rec.Type == "http" && rec.LeaseID == "") || (rec.Type != "http" && rec.PublicationID == "")
-	if needAbsenceProof && identityNeedsBinding(rec) && hasPriorPublicationEvidence(rec) {
-		migrated, merr := migrateLegacyServiceIdentity(store, rec, k, keyID, relayURL, ops)
-		if merr != nil {
-			return "", merr
-		}
-		rec = migrated
-	}
-	if rec.Type == "http" {
-		httpNeverPublished := rec.LeaseID == "" && rec.PublicURL == "" && rec.DesiredState == config.DesiredConfigured
-		if !httpNeverPublished {
-			revokedIDs, discURL, rerr := revokeAllMatchingHTTPLeases(relayURL, k, keyID, rec, ops)
-			if rerr != nil {
-				return rec.LeaseID, fmt.Errorf("cannot verify/revoke remote HTTP lease before removal (retryable): %w", rerr)
-			}
-			checkURL := rec.PublicURL
-			if checkURL == "" {
-				checkURL = discURL
-			}
-			if checkURL != "" {
-				if perr := confirmHTTPOffline(checkURL, ops); perr != nil {
-					return rec.LeaseID, perr
-				}
-			}
-			clearLocalRevokedLeases(store, rec, revokedIDs)
-		}
-		return rec.LeaseID, stopAndCleanupLocalService(store, rec, ops)
-	}
-	foundID, _, found, err := resolveRelayPublication(relayURL, k, keyID, rec, ops)
-	if err != nil {
-		return "", fmt.Errorf("cannot verify remote route before removal (retryable): %w", err)
-	}
-	if !found && rec.PublicationID != "" {
-		return rec.PublicationID, fmt.Errorf("publication %q not found under current key (stale key or wrong owner; use --forget-local to remove local state only)", rec.PublicationID)
-	}
-	pubID := foundID
-	if pubID != "" {
-		st, body, callErr := ops.mgmtCall(relayURL, k, keyID, http.MethodDelete, "/v1/agent/mcp-routes/"+pubID)
-		if callErr != nil {
-			return pubID, fmt.Errorf("relay delete failed (retryable): %w", callErr)
-		}
-		if st != http.StatusOK {
-			return pubID, fmt.Errorf("relay delete returned HTTP %d: %s", st, strings.TrimSpace(string(body)))
-		}
-		// Confirm absence from the same authorized inventory.
-		if _, _, stillPresent, verr := resolveRelayPublication(relayURL, k, keyID, rec, ops); verr != nil {
-			return pubID, fmt.Errorf("cannot confirm remote route absence after delete: %w", verr)
-		} else if stillPresent {
-			return pubID, fmt.Errorf("publication %q still present in relay inventory after delete", pubID)
-		}
-	}
-	if err := stopAndCleanupLocalService(store, rec, ops); err != nil {
-		return pubID, err
-	}
-	return pubID, nil
+	return executeCoordinatedRemoveAuthoritative(store, rec, k, keyID, ops)
 }
 
 // reconcileBackoff computes bounded exponential backoff (5s base, capped at 5m)
@@ -804,6 +533,18 @@ func reconcileServiceOnce(store *config.ServiceStore, name string, k *identity.K
 		return rep, nil
 	}
 
+	// OCL-R11-003: Retry any committed pending removal tombstones for this
+	// profile under each service's operation lock (never touching live services).
+	_ = reconcilePendingRemovalTombstones(rec.Profile, store)
+
+	// OCL-R11-001: Operation-kind-aware interrupted-operation recovery BEFORE
+	// generic desired-state reconciliation so an interrupted DesiredStarting
+	// startup (or interrupted stop/remove) is recovered cleanly instead of
+	// being erased by DESIRED_NOT_ENABLED.
+	if handled, recRep, recErr := recoverInterruptedOperation(store, rec, k, keyID, relayURL, ops, now); handled {
+		return recRep, recErr
+	}
+
 	if repaired, didRepair, rerr := repairServicePublicationBinding(store, rec, relayURL, k, keyID, ops); rerr != nil {
 		return ServiceStatusReport{}, rerr
 	} else if didRepair {
@@ -854,59 +595,87 @@ func reconcileServiceOnce(store *config.ServiceStore, name string, k *identity.K
 		return rep, nil
 	}
 
-	if rep.State == ServiceStateServing && rec.ConfigGeneration <= rec.AppliedConfigGeneration {
-		goodGen := rep.StateGeneration
-		if goodGen == 0 {
-			goodGen = prevGoodGen
+	// Settle SERVING state: either no config change is pending, or a prior
+	// config-rebind operation for this EXACT ConfigGeneration is in
+	// RebindPhaseAwaitingProof OR in INSPECT_ONLY evidence-recovery mode
+	// (e.g. PROOF_DEADLINE_EXPIRED or APPLYING_OUTCOME_UNCERTAIN, OCL-R10-001).
+	rebindAwaitingProof := rec.ConfigGeneration > rec.AppliedConfigGeneration &&
+		rec.Reconcile != nil &&
+		rec.Reconcile.PendingRebindGeneration == rec.ConfigGeneration &&
+		(rec.Reconcile.Phase == config.RebindPhaseAwaitingProof ||
+			(rec.Reconcile.Phase == config.RebindPhaseRecoveryNeeded &&
+				(rec.Reconcile.Disposition == config.RecoveryInspectOnly ||
+					rec.Reconcile.Disposition == config.RecoveryManual ||
+					rec.Reconcile.LastErrorCode == "PROOF_DEADLINE_EXPIRED")) ||
+			rec.Reconcile.LastErrorCode == "CONFIG_REBIND_PENDING_READY" ||
+			rec.Reconcile.LastErrorCode == "CONFIG_GENERATION_UNVERIFIED")
+	if rep.State == ServiceStateServing && (rec.ConfigGeneration <= rec.AppliedConfigGeneration || rebindAwaitingProof) {
+		targetGen := rec.AppliedConfigGeneration
+		if targetGen <= 0 {
+			targetGen = rec.ConfigGeneration
+			if targetGen <= 0 {
+				targetGen = 1
+			}
 		}
-		goodURL := rep.PublicURL
-		if goodURL == "" {
-			goodURL = prevGoodURL
+		expectedOpID := ""
+		awaitingAnyOp := rebindAwaitingProof ||
+			(rec.Reconcile != nil && (rec.Reconcile.Phase == config.RebindPhaseAwaitingProof ||
+				(rec.Reconcile.Phase == config.RebindPhaseRecoveryNeeded && rec.Reconcile.Disposition == config.RecoveryInspectOnly)))
+		if rebindAwaitingProof {
+			targetGen = rec.ConfigGeneration
 		}
-		if _, uerr := store.UpdateCAS(rec.Name, rec.Revision, func(r *config.ServiceRecord) error {
-			if rep.PublicationID != "" && r.PublicationID == "" {
-				r.PublicationID = rep.PublicationID
-				if r.Identity != nil {
-					r.Identity.PublicationID = rep.PublicationID
+		if awaitingAnyOp && rec.Reconcile != nil {
+			expectedOpID = rec.Reconcile.OperationID
+			// OCL-R9-009 / OCL-R10-001 / OCL-R11-008: Enforce bounded proof
+			// deadline across ALL admitted operations awaiting runtime proof
+			// (config rebind, start, AND same-generation restart).
+			if rec.Reconcile.ProofDeadline != "" && rep.ObservedConfigGeneration != targetGen {
+				if dl, perr := time.Parse(time.RFC3339, rec.Reconcile.ProofDeadline); perr == nil && now.After(dl) {
+					if _, uerr := store.UpdateCAS(rec.Name, rec.Revision, func(r *config.ServiceRecord) error {
+						if r.Reconcile == nil {
+							r.Reconcile = &config.ReconcileStatus{}
+						}
+						r.Reconcile.Phase = config.RebindPhaseRecoveryNeeded
+						r.Reconcile.Disposition = config.RecoveryInspectOnly
+						r.Reconcile.LastTransitionAt = now.UTC().Format(time.RFC3339)
+						if r.Reconcile.FailureLayer == "" {
+							r.Reconcile.FailureLayer = "runtime_evidence"
+						}
+						r.Reconcile.ErrorClassification = "transient"
+						r.Reconcile.LastErrorCode = "PROOF_DEADLINE_EXPIRED"
+						r.Reconcile.LastErrorDetail = fmt.Sprintf("runtime configuration proof for generation %d did not arrive before deadline %s; transport remains serving (inspect-only recovery)", targetGen, rec.Reconcile.ProofDeadline)
+						r.Reconcile.LastConfirmedStage = "SERVING_UNVERIFIED_CONFIG"
+						return nil
+					}); uerr != nil {
+						return rep, uerr
+					}
+					return rep, nil
 				}
 			}
-			if rep.LeaseID != "" && r.LeaseID == "" {
-				r.LeaseID = rep.LeaseID
+		}
+		// OCL-R11-010: For steady-state already-VERIFIED serving services with
+		// verified current runtime and no pending operation, record ordinary
+		// health/discovery observations via recordServiceObservationCAS without
+		// rewriting completed operation metadata.
+		steadyVerified := !awaitingAnyOp &&
+			rec.ConfigGeneration <= rec.AppliedConfigGeneration &&
+			rep.CurrentRuntimeVerified &&
+			rec.Reconcile != nil &&
+			rec.Reconcile.Phase == config.RebindPhaseVerified
+		if steadyVerified {
+			if _, uerr := recordServiceObservationCAS(store, rec.Name, rec.Revision, rep); uerr != nil {
+				return rep, uerr
 			}
-			if rep.PublicURL != "" {
-				r.PublicURL = rep.PublicURL
-			}
-			if r.ConfigGeneration > r.AppliedConfigGeneration {
-				r.AppliedConfigGeneration = r.ConfigGeneration
-			}
-			r.Reconcile = &config.ReconcileStatus{
-				ObservedGeneration:    rep.StateGeneration,
-				LastGoodGeneration:    goodGen,
-				Attempt:               0,
-				LastTransitionAt:      now.UTC().Format(time.RFC3339),
-				LastConfirmedStage:    "SERVING",
-				LastVerifiedPublicURL: goodURL,
-				Terminal:              false,
-			}
-			return nil
-		}); uerr != nil {
+			return rep, nil
+		}
+		if _, uerr := settleServiceReadinessForOpCAS(store, rec.Name, rec.Revision, expectedOpID, targetGen, rep, prevGoodGen, prevGoodURL, now); uerr != nil {
 			return rep, uerr
 		}
 		return rep, nil
 	}
 
-	// Pending mutable target config change: restart publisher/backend to apply.
-	if rec.ConfigGeneration > rec.AppliedConfigGeneration && rec.SystemdUnit != "" {
-		if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-			_, _ = ops.systemctl("restart", rec.BackendUnit)
-		}
-		if out, serr := ops.systemctl("restart", rec.SystemdUnit); serr != nil {
-			return rep, fmt.Errorf("config rebind restart failed: %v (%s)", serr, strings.TrimSpace(out))
-		}
-		return rep, nil
-	}
-
-	// Check bounded backoff before attempting restart.
+	// Check bounded backoff before entering ANY recovery or config-rebind
+	// branch that performs a restart (OCL-REL-002).
 	if rec.Reconcile != nil && rec.Reconcile.NextRetryAt != "" {
 		if nextAt, perr := time.Parse(time.RFC3339, rec.Reconcile.NextRetryAt); perr == nil && now.Before(nextAt) {
 			return rep, nil
@@ -917,6 +686,14 @@ func reconcileServiceOnce(store *config.ServiceStore, name string, k *identity.K
 	if rec.Reconcile != nil {
 		attempt = rec.Reconcile.Attempt
 	}
+
+	// Pending mutable target config change: delegate to the canonical
+	// cross-process operation coordinator (OCL-R7-001..003).
+	if rec.ConfigGeneration > rec.AppliedConfigGeneration && rec.SystemdUnit != "" {
+		_, rebindErr := executeCoordinatedRebind(store, name, rep, prevGoodGen, prevGoodURL, ops, now)
+		return rep, rebindErr
+	}
+
 	errDetail := rep.LastFailure
 	if errDetail == "" {
 		if layer == "backend" {
@@ -926,63 +703,9 @@ func reconcileServiceOnce(store *config.ServiceStore, name string, k *identity.K
 		}
 	}
 
-	// Narrowest safe recovery by failing layer:
-	// - Backend layer down with active publisher -> restart ONLY managed backend, retain route.
-	// - Agent/publisher inactive -> restart publisher (and managed backend if applicable).
-	if layer == "backend" && rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-		freshRec, fok, ferr := store.Get(name)
-		if ferr != nil || !fok || freshRec.DesiredState != config.DesiredEnabled {
-			return rep, nil
-		}
-		if out, serr := ops.systemctl("restart", rec.BackendUnit); serr != nil {
-			errCode = "BACKEND_RESTART_FAILED"
-			errDetail = fmt.Sprintf("%v (%s)", serr, strings.TrimSpace(out))
-		} else if afterRec, aok, _ := store.Get(name); aok && afterRec.DesiredState != config.DesiredEnabled {
-			_, _ = ops.systemctl("stop", rec.BackendUnit)
-			return rep, fmt.Errorf("concurrent disable committed during backend restart for %q", name)
-		}
-	} else if rep.ProcessState != "active" && rec.SystemdUnit != "" {
-		// Re-read DesiredState immediately before external restart side effects.
-		freshRec, fok, ferr := store.Get(name)
-		if ferr != nil || !fok || freshRec.DesiredState != config.DesiredEnabled {
-			return rep, nil
-		}
-		if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-			_, _ = ops.systemctl("start", rec.BackendUnit)
-		}
-		if out, serr := ops.systemctl("start", rec.SystemdUnit); serr != nil {
-			errCode = "SYSTEMD_START_FAILED"
-			errDetail = fmt.Sprintf("%v (%s)", serr, strings.TrimSpace(out))
-		} else {
-			// Recheck DesiredState after restart; stop immediately if concurrently disabled.
-			if afterRec, aok, _ := store.Get(name); aok && afterRec.DesiredState != config.DesiredEnabled {
-				_, _ = ops.systemctl("stop", rec.SystemdUnit)
-				if rec.BackendMode == config.BackendManaged && rec.BackendUnit != "" {
-					_, _ = ops.systemctl("stop", rec.BackendUnit)
-				}
-				return rep, fmt.Errorf("concurrent disable committed during restart for %q", name)
-			}
-		}
-	}
-	nextRetry := now.Add(reconcileBackoff(attempt, now.UnixNano()))
-	if _, uerr := store.UpdateCAS(rec.Name, rec.Revision, func(r *config.ServiceRecord) error {
-		r.Reconcile = &config.ReconcileStatus{
-			ObservedGeneration:    rep.StateGeneration,
-			LastGoodGeneration:    prevGoodGen,
-			Attempt:               attempt + 1,
-			NextRetryAt:           nextRetry.UTC().Format(time.RFC3339),
-			LastTransitionAt:      now.UTC().Format(time.RFC3339),
-			FailureLayer:          layer,
-			ErrorClassification:   classification,
-			LastErrorCode:         errCode,
-			LastErrorDetail:       errDetail,
-			LastConfirmedStage:    rep.VerificationLevel,
-			LastVerifiedPublicURL: prevGoodURL,
-			Terminal:              false,
-		}
-		return nil
-	}); uerr != nil {
-		return rep, uerr
+	// Narrowest safe recovery by failing layer via canonical operation coordinator (OCL-R7-001, OCL-R7-004, OCL-R10-010).
+	if err := executeCoordinatedRecovery(store, rec, k, keyID, layer, classification, errCode, errDetail, rep, prevGoodGen, prevGoodURL, attempt, ops, now); err != nil {
+		return rep, err
 	}
 	return rep, nil
 }

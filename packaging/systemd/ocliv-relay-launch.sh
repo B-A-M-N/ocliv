@@ -33,5 +33,17 @@ fi
 if [ -n "${OCLIV_MCP_PORT:-}" ]; then
   ARGS="$ARGS --mcp-port=$OCLIV_MCP_PORT"
 fi
+# Restricted Unix-domain socket for Caddy -> relay trusted-edge traffic (SEC-001).
+# When OCLIV_EDGE_SOCKET is set (e.g. /run/ocliv/edge.sock), the relay serves
+# ingress exclusively over the Unix socket instead of loopback TCP.
+if [ -n "${OCLIV_EDGE_SOCKET:-}" ]; then
+  ARGS="$ARGS --edge-socket=$OCLIV_EDGE_SOCKET"
+  if [ -n "${OCLIV_EDGE_SOCKET_MODE:-}" ]; then
+    ARGS="$ARGS --edge-socket-mode=$OCLIV_EDGE_SOCKET_MODE"
+  fi
+  if [ -n "${OCLIV_EDGE_SOCKET_GROUP:-}" ]; then
+    ARGS="$ARGS --edge-socket-group=$OCLIV_EDGE_SOCKET_GROUP"
+  fi
+fi
 # shellcheck disable=SC2086
 exec $BIN $ARGS

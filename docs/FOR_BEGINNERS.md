@@ -2,6 +2,12 @@
 
 Welcome! If you are new to AI tools, terminals, servers, or "MCPs," you are in the right place. You do **not** need to be a programmer or a network engineer to read this.
 
+> **Quick orientation & safety boundaries (30-second version):**
+> - **Two roles:** The **relay** is the machine with public HTTPS (e.g., a small VPS or home Linux host forwarding TCP 443). The **publisher** is the computer running your local tools — it makes outbound connections only and needs zero router port forwarding.
+> - **What Ocliv enforces:** Mandatory OAuth 2.1, outbound-only publisher tunnels, bearer-token stripping at the relay, and instant kill switches (`ocliv stop`, `ocliv revoke`).
+> - **What Ocliv cannot enforce:** It cannot stop an AI from misusing a tool you authorized. Start with read-only or narrowly scoped MCP tools first.
+> - **Ready to install right now?** Jump directly to **Part 2: Step-by-Step Setup Guide** below, or read Part 1 first if you want a deeper primer on AI safety.
+
 This manual is divided into three parts:
 1. **Part 1: AI & MCPs for Humans** — how to think about AI, the very real dangers of giving an AI tools on your computer, and how to stay safe.
 2. **Part 2: Step-by-Step Setup Guide** — how to install Ocliv, publish a tool from your computer, and connect it to **ChatGPT** or **Gemini** in plain English.
@@ -200,6 +206,30 @@ ocliv connect google mytools --type gemini --approve --secret-out ~/mytools-goog
 ```
 
 Paste the **MCP URL**, **Client ID**, and **Client Secret** into Gemini, then delete the temporary secret file (`rm ~/mytools-google-secret.txt`).
+
+---
+
+## Step 3C: Connect an Autonomous Agent (No Browser)
+
+ChatGPT and Gemini sign in through a browser. If you have an agent that
+runs on its own (a script, a server-side bot) and cannot open a login
+page, give it an **Agent API key** instead. On your computer run:
+
+```sh
+ocliv connect agent create mytools --label my-agent
+```
+
+The command prints the **API key once** — save it immediately, it is
+never shown again. Give the agent two values:
+
+* **MCP URL:** your service's permanent HTTPS address (`.../mcp`)
+* **Header:** `Authorization: Bearer <the API key>`
+
+An agent key only lets that one agent call the tools of that one
+service — it is **not** a ChatGPT/OpenAI key, **not** a publisher
+enrollment key, and **not** an Ocliv admin credential. To retire it:
+`ocliv connect agent revoke mytools <CREDENTIAL_ID>` (access dies
+immediately), or `ocliv connect agent rotate ...` to replace it.
 
 ---
 
